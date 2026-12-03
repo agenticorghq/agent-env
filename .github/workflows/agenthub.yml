@@ -1,0 +1,210 @@
+name: AgentHub CI & Release
+on:
+  push:
+    branches: [main, preview]
+  pull_request:
+    branches: [main, preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Verify single-implementation source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -E '(^|/)[^/]+\.py$|^(pyproject\.toml|requirements\.lock|apply|reconcile\.sh|scripts/bootstrap\.sh|scripts/test\.sh|\.github/workflows/ci\.yml)$|^(src/agent_hub|configs|manifests|vendor|skills|examples)/'; then
+            echo 'Unexpected legacy implementation or duplicate catalog files.' >&2
+            exit 1
+          fi
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:bun
+      - name: Verify pinned upstream sources (with retry)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npm run test:sources; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          exit 1
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, target: bun-linux-x64}
+          - {runner: ubuntu-24.04-arm, target: bun-linux-arm64}
+          - {runner: macos-15-intel, target: bun-darwin-x64}
+          - {runner: macos-15, target: bun-darwin-arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun --version
+      - run: npm ci --ignore-scripts
+      - run: bun run scripts/build-agenthub.ts "${{ matrix.target }}"
+      - name: Standalone binary and installer smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="agent-hub-${TARGET#bun-}"
+          bin="$PWD/dist/$name"
+          "$bin" version
+          "$bin" profile list
+          node --experimental-strip-types tests/agenthub/installer-smoke.ts "$bin"
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          cd "$temp"
+          git init -q
+          mkdir "$temp/home"
+          HOME="$temp/home" "$bin" profile install rust-backend --no-hooks
+          HOME="$temp/home" "$bin" apply --check
+          HOME="$temp/home" "$bin" info
+          HOME="$temp/home" "$bin" profile show rust-backend --json >/dev/null
+          HOME="$temp/home" "$bin" catalog create --stdin <<'EOF'
+          {"schema":1,"skills":{"ci-smoke":{"policy":"auto","files":{"SKILL.md":"---\nname: ci-smoke\ndescription: CI smoke\n---\nSmoke\n"}}}}
+          EOF
+          HOME="$temp/home" "$bin" profile create rust-backend --skills ci-smoke
+          HOME="$temp/home" "$bin" update --no-hooks
+          test -f "$temp/.agents/skills/ci-smoke/SKILL.md"
+          HOME="$temp/home" "$bin" apply --check
+          for attempt in 1 2 3; do
+            if HOME="$temp/home" "$bin" machine apply --no-refresh --no-tools; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          test -f "$temp/home/.agents/skills/agent-browser/SKILL.md"
+          HOME="$temp/home" "$bin" machine apply --check
+          HOME="$temp/home" "$bin" global apply --check
+          HOME="$temp/home" "$bin" machine apply --validate
+          # Exercise real Bun.TOML.parse Cargo merge path on the compiled standalone binary.
+          mkdir -p "$temp/cargo-home/.cargo" "$temp/stub-bin"
+          for tool in gortex agent-browser sccache rg jq uv; do
+            printf '#!/bin/sh\nexit 0\n' > "$temp/stub-bin/$tool"
+            chmod +x "$temp/stub-bin/$tool"
+          done
+          printf 'note = """\n[build]\n"""\n[build]\njobs = 4\n' > "$temp/cargo-home/.cargo/config.toml"
+          for attempt in 1 2 3; do
+            if HOME="$temp/cargo-home" CARGO_HOME="$temp/cargo-home/.cargo" PATH="$temp/stub-bin:$PATH" "$bin" machine apply --no-refresh; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          grep -q 'rustc-wrapper = "sccache"' "$temp/cargo-home/.cargo/config.toml"
+          grep -q 'jobs = 4' "$temp/cargo-home/.cargo/config.toml"
+          HOME="$temp/cargo-home" CARGO_HOME="$temp/cargo-home/.cargo" PATH="$temp/stub-bin:$PATH" "$bin" machine apply --check
+          cd -
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "dist/$name" | awk '{print $1}' > "dist/$name.sha256"
+          else
+            sha256sum "dist/$name" | awk '{print $1}' > "dist/$name.sha256"
+          fi
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/agent-hub-*
+          if-no-files-found: error
+  release:
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/preview')
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: agenthub-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .bun-version
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify artifacts and publish commit-addressed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="agent-hub-$GITHUB_SHA"
+          bun_version="$(tr -d '[:space:]' < .bun-version)"
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 8
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            bin="dist/agent-hub-$target"
+            sha_file="$bin.sha256"
+            test -f "$bin" && test -f "$sha_file"
+            expected="$(awk '{print $1; exit}' "$sha_file")"
+            actual="$(sha256sum "$bin" | awk '{print $1}')"
+            test "${#expected}" -eq 64 && test "$actual" = "$expected"
+          done
+          stable_notes="Full regression tests, strict typecheck, pinned-source checks, and standalone installer/global-config/Cargo-TOML smoke tests passed. Bun $bun_version. Source: $GITHUB_SHA."
+          preview_notes="Preview prerelease from $GITHUB_REF. Full regression tests, strict typecheck, pinned-source checks, and standalone installer/global-config/Cargo-TOML smoke tests passed. Bun $bun_version. Source: $GITHUB_SHA."
+          publish_needed=true
+          # Delete any interrupted/incomplete draft releases for this tag by ID (no --cleanup-tag on tagless drafts).
+          draft_ids="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "add | map(select(.draft == true and .tag_name == \"$tag\")) | .[].id")"
+          for draft_id in $draft_ids; do
+            echo "Deleting incomplete draft release #$draft_id for $tag before re-uploading all 8 assets."
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$draft_id"
+          done
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            is_pre="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
+            if [ "$is_draft" = "false" ] && [ "$GITHUB_REF" = "refs/heads/main" ] && [ "$is_pre" = "true" ]; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest --title "AgentHub ${GITHUB_SHA:0:8}" --notes "$stable_notes"
+              echo "Promoted existing published prerelease $tag to stable without modifying immutable assets."
+              publish_needed=false
+            elif [ "$is_draft" = "false" ]; then
+              echo "Published release $tag already exists; not overwriting immutable release assets."
+              publish_needed=false
+            fi
+          fi
+          if [ "$publish_needed" = "true" ]; then
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              # Create as draft while uploading all 8 assets (~360 MB), then publish atomically.
+              gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "AgentHub ${GITHUB_SHA:0:8}" --notes "$stable_notes"
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+            else
+              gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --title "AgentHub preview ${GITHUB_SHA:0:8}" --notes "$preview_notes"
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+              # Prune old preview prereleases beyond the latest 20 to avoid unbounded release accumulation.
+              old_pre="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq 'add | map(select(.draft == false and .prerelease == true and (.tag_name | test("^agent-hub-([0-9a-f]{40}|[0-9a-f]{64})$")))) | .[20:] | .[].tag_name')"
+              for old_tag in $old_pre; do
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+              done
+            fi
+          fi

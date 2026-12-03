@@ -1,0 +1,46 @@
+{
+  "name": "agent-hub",
+  "version": "0.1.0",
+  "description": "Desired State Configuration (DSC) for Claude Code, Codex, and Google Antigravity",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agenticorghq/agent-hub.git"
+  },
+  "homepage": "https://github.com/agenticorghq/agent-hub#readme",
+  "bugs": {
+    "url": "https://github.com/agenticorghq/agent-hub/issues"
+  },
+  "keywords": [
+    "agent-hub",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "desired-state-configuration",
+    "skills",
+    "cli"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/agenthub/*.test.ts",
+    "test:bun": "bun test --timeout 30000 tests/agenthub/*.test.ts",
+    "test:sources": "node --experimental-strip-types tests/agenthub/source-smoke.ts",
+    "test:vm": "node --experimental-strip-types scripts/test-lima-vm.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "bun run scripts/build-agenthub.ts",
+    "dev": "bun run src/agenthub/cli.ts"
+  },
+  "dependencies": {
+    "commander": "15.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "25.1.0",
+    "typescript": "5.8.3",
+    "yaml": "2.9.1"
+  },
+  "overrides": {
+    "undici-types": "7.16.0"
+  }
+}

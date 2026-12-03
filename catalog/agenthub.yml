@@ -1,0 +1,518 @@
+schema: 1
+version: 0.1.0
+skills:
+  architecture-rules:
+    name: architecture-rules
+    policy: auto
+    path: skills/architecture-rules
+  engineering-protocol:
+    name: engineering-protocol
+    policy: auto
+    path: skills/engineering-protocol
+  modern-web-guidance:
+    name: modern-web-guidance
+    policy: auto
+    git:
+      repo: GoogleChrome/modern-web-guidance
+      revision: 9eb7c2884b645e85d6da1731fcaa96f5146f01a6
+      path: skills/modern-web-guidance
+  chrome-extensions:
+    name: chrome-extensions
+    policy: auto
+    git:
+      repo: GoogleChrome/modern-web-guidance
+      revision: 9eb7c2884b645e85d6da1731fcaa96f5146f01a6
+      path: skills/chrome-extensions
+  unslop:
+    name: unslop
+    policy: auto
+    git:
+      repo: heydamir/unslop
+      revision: 620163eedb3529d9cd23a3994ed8d287d06f760d
+      path: skills/unslop
+  agent-browser:
+    name: agent-browser
+    policy: auto
+    git:
+      repo: vercel-labs/agent-browser
+      revision: f70fe8d918b364ad735d5535c853893d15d32cdb
+      path: skills/agent-browser
+  grill-me:
+    name: grill-me
+    policy: manual
+    git:
+      repo: mattpocock/skills
+      revision: fe3b143d813e0d9f0b22531e4e4c5f239745d643
+      path: skills/productivity/grill-me
+  perfect-docs:
+    name: perfect-docs
+    policy: manual
+    git:
+      repo: mattpocock/skills
+      revision: fe3b143d813e0d9f0b22531e4e4c5f239745d643
+      path: skills/in-progress/perfect-docs
+  codebase-design:
+    name: codebase-design
+    policy: manual
+    git:
+      repo: mattpocock/skills
+      revision: fe3b143d813e0d9f0b22531e4e4c5f239745d643
+      path: skills/engineering/codebase-design
+  improve-codebase-architecture:
+    name: improve-codebase-architecture
+    policy: manual
+    git:
+      repo: mattpocock/skills
+      revision: fe3b143d813e0d9f0b22531e4e4c5f239745d643
+      path: skills/engineering/improve-codebase-architecture
+  prototype:
+    name: prototype
+    policy: manual
+    git:
+      repo: mattpocock/skills
+      revision: fe3b143d813e0d9f0b22531e4e4c5f239745d643
+      path: skills/engineering/prototype
+  vercel-react-native-skills:
+    name: vercel-react-native-skills
+    policy: auto
+    git:
+      repo: vercel-labs/agent-skills
+      revision: 5a37a6329fbad3666c3207392a6a7c0110e92efb
+      path: skills/react-native-skills
+  rust-cli-vsa:
+    name: rust-cli-vsa
+    policy: auto
+    path: skills/rust-cli-vsa
+  svelte-5:
+    name: svelte-5
+    policy: auto
+    path: skills/svelte-5
+  mobile-vsa-code-push:
+    name: mobile-vsa-code-push
+    policy: auto
+    path: skills/mobile-vsa-code-push
+  principal-ui-designer:
+    name: principal-ui-designer
+    policy: auto
+    path: skills/principal-ui-designer
+  tech-spec-drive:
+    name: tech-spec-drive
+    policy: auto
+    path: skills/tech-spec-drive
+  backend-engineering:
+    name: backend-engineering
+    policy: auto
+    path: skills/backend-engineering
+  web-engineering:
+    name: web-engineering
+    policy: auto
+    path: skills/web-engineering
+  mobile-engineering:
+    name: mobile-engineering
+    policy: auto
+    path: skills/mobile-engineering
+  desktop-engineering:
+    name: desktop-engineering
+    policy: auto
+    path: skills/desktop-engineering
+  swiftui-engineering:
+    name: swiftui-engineering
+    policy: auto
+    path: skills/swiftui-engineering
+  react-web-engineering:
+    name: react-web-engineering
+    policy: auto
+    path: skills/react-web-engineering
+  dotnet-engineering:
+    name: dotnet-engineering
+    policy: auto
+    path: skills/dotnet-engineering
+  tauri-engineering:
+    name: tauri-engineering
+    policy: auto
+    path: skills/tauri-engineering
+  mobile-performance:
+    name: mobile-performance
+    policy: private
+    path: skills/mobile-performance
+  native-ios:
+    name: native-ios
+    policy: private
+    path: skills/native-ios
+  native-android:
+    name: native-android
+    policy: private
+    path: skills/native-android
+  ios-signing:
+    name: ios-signing
+    policy: private
+    path: skills/ios-signing
+  android-signing:
+    name: android-signing
+    policy: private
+    path: skills/android-signing
+  desktop-release:
+    name: desktop-release
+    policy: private
+    path: skills/desktop-release
+  mobile-qa:
+    name: mobile-qa
+    policy: private
+    path: skills/mobile-qa
+  accessibility-review:
+    name: accessibility-review
+    policy: private
+    path: skills/accessibility-review
+  api-security:
+    name: api-security
+    policy: private
+    path: skills/api-security
+  database-engineering:
+    name: database-engineering
+    policy: private
+    path: skills/database-engineering
+  supabase:
+    name: supabase
+    policy: auto
+    git:
+      repo: supabase/agent-skills
+      revision: c9be0e931b7930f7d02126d04774d904c381e7d7
+      path: skills/supabase
+  supabase-postgres-best-practices:
+    name: supabase-postgres-best-practices
+    policy: auto
+    git:
+      repo: supabase/agent-skills
+      revision: c9be0e931b7930f7d02126d04774d904c381e7d7
+      path: skills/supabase-postgres-best-practices
+  cloudflare:
+    name: cloudflare
+    policy: auto
+    git:
+      repo: cloudflare/skills
+      revision: ff191de7d903788eceaf516a514ae7d3b56b924a
+      path: skills/cloudflare
+  workers-best-practices:
+    name: workers-best-practices
+    policy: auto
+    git:
+      repo: cloudflare/skills
+      revision: ff191de7d903788eceaf516a514ae7d3b56b924a
+      path: skills/workers-best-practices
+  wrangler:
+    name: wrangler
+    policy: auto
+    git:
+      repo: cloudflare/skills
+      revision: ff191de7d903788eceaf516a514ae7d3b56b924a
+      path: skills/wrangler
+  cf-cli:
+    name: cf-cli
+    policy: auto
+    git:
+      repo: cloudflare/skills
+      revision: ff191de7d903788eceaf516a514ae7d3b56b924a
+      path: skills/cf-cli
+profiles:
+  engineering:
+    description: Universal architecture and delivery foundation
+    extends: []
+    skills:
+      - architecture-rules
+      - engineering-protocol
+    agents:
+      - architecture-reviewer
+  ui:
+    description: Technology-neutral interaction design and accessibility
+    extends:
+      - engineering
+    skills:
+      - principal-ui-designer
+      - accessibility-review
+    agents:
+      - ui-designer
+  web:
+    description: Web engineering and browser UI
+    extends:
+      - ui
+    skills:
+      - web-engineering
+      - unslop
+      - modern-web-guidance
+    agents:
+      - browser-qa
+  svelte:
+    description: Svelte 5 / SvelteKit frontend
+    extends:
+      - web
+    skills:
+      - svelte-5
+    agents:
+      - svelte-developer
+  react:
+    description: React / Next.js frontend
+    extends:
+      - web
+    skills:
+      - react-web-engineering
+    agents:
+      - react-developer
+  backend:
+    description: Domain, API and data boundaries
+    extends:
+      - engineering
+    skills:
+      - backend-engineering
+      - database-engineering
+      - api-security
+    agents:
+      - database-engineer
+      - api-security-reviewer
+  rust:
+    description: Rust engineering
+    extends:
+      - engineering
+    skills:
+      - rust-cli-vsa
+    agents: []
+  rust-backend:
+    description: Rust backend
+    extends:
+      - backend
+      - rust
+    skills: []
+    agents:
+      - rust-developer
+  dotnet:
+    description: .NET backend
+    extends:
+      - backend
+    skills:
+      - dotnet-engineering
+    agents:
+      - dotnet-developer
+  mobile:
+    description: Mobile foundation and device specialists
+    extends:
+      - ui
+    skills:
+      - mobile-engineering
+      - mobile-performance
+      - native-ios
+      - native-android
+      - ios-signing
+      - android-signing
+      - mobile-qa
+    agents:
+      - mobile-performance-engineer
+      - native-ios-engineer
+      - native-android-engineer
+      - ios-release-engineer
+      - android-release-engineer
+      - mobile-qa-engineer
+  react-native:
+    description: React Native / Expo
+    extends:
+      - mobile
+    skills:
+      - vercel-react-native-skills
+      - mobile-vsa-code-push
+    agents:
+      - react-native-developer
+  desktop:
+    description: Desktop foundation
+    extends:
+      - ui
+    skills:
+      - desktop-engineering
+      - desktop-release
+    agents:
+      - desktop-release-engineer
+  swiftui-desktop:
+    description: SwiftUI macOS
+    extends:
+      - desktop
+    skills:
+      - swiftui-engineering
+    agents:
+      - swiftui-developer
+  tauri:
+    description: Tauri desktop
+    extends:
+      - desktop
+      - web
+      - rust
+    skills:
+      - tauri-engineering
+    agents:
+      - tauri-developer
+  supabase:
+    description: Optional Supabase application integration
+    extends:
+      - engineering
+    skills:
+      - supabase
+      - supabase-postgres-best-practices
+      - database-engineering
+    agents:
+      - supabase-engineer
+  cloudflare:
+    description: Optional Cloudflare Workers and Wrangler
+    extends:
+      - engineering
+    skills:
+      - cloudflare
+      - workers-best-practices
+      - wrangler
+      - cf-cli
+    agents:
+      - cloudflare-engineer
+  tech-spec:
+    description: Optional technical specification workflow
+    extends:
+      - engineering
+    skills:
+      - tech-spec-drive
+    agents: []
+specialists:
+  architecture-reviewer:
+    description: Review structural changes, dependency direction, coupling and cross-component contracts.
+    skills:
+      - architecture-rules
+    body: Load the architecture-rules skill. Review actual dependencies, public contracts, blast radius and tests; favor cohesive changes over speculative abstractions. Return specific recommendations and evidence.
+  ui-designer:
+    description: Design and critique accessible interface behavior and visual hierarchy.
+    skills:
+      - principal-ui-designer
+      - accessibility-review
+    body: ""
+  browser-qa:
+    description: Investigate and verify web behavior using the globally installed agent-browser when available.
+    skills:
+      - web-engineering
+    body: Use actual screenshots and browser interactions. Summarize findings rather than flooding the parent context.
+  svelte-developer:
+    description: Implement Svelte/SvelteKit frontend features.
+    skills:
+      - svelte-5
+      - web-engineering
+      - modern-web-guidance
+      - unslop
+    body: ""
+  react-developer:
+    description: Implement React and Next.js frontend features.
+    skills:
+      - react-web-engineering
+      - web-engineering
+      - modern-web-guidance
+    body: ""
+  rust-developer:
+    description: Implement Rust modules and backend features.
+    skills:
+      - rust-cli-vsa
+      - backend-engineering
+    body: ""
+  dotnet-developer:
+    description: Implement .NET services and backend modules.
+    skills:
+      - dotnet-engineering
+      - backend-engineering
+    body: ""
+  database-engineer:
+    description: Review query performance, schemas and migration safety.
+    skills:
+      - database-engineering
+    body: ""
+  api-security-reviewer:
+    description: Review authentication, authorization and service trust boundaries.
+    skills:
+      - api-security
+    body: ""
+  react-native-developer:
+    description: Implement React Native and Expo features; delegate native and release tasks.
+    skills:
+      - mobile-engineering
+      - vercel-react-native-skills
+      - mobile-vsa-code-push
+    body: ""
+  mobile-performance-engineer:
+    description: Profile mobile startup, rendering, memory and animation bottlenecks.
+    skills:
+      - mobile-performance
+    body: ""
+  native-ios-engineer:
+    description: Implement iOS native modules, Swift bridges and platform integration.
+    skills:
+      - native-ios
+    body: ""
+  native-android-engineer:
+    description: Implement Android native modules, Kotlin bridges and platform integration.
+    skills:
+      - native-android
+    body: ""
+  ios-release-engineer:
+    description: Prepare iOS signing, provisioning, TestFlight and App Store distribution.
+    skills:
+      - ios-signing
+    body: ""
+  android-release-engineer:
+    description: Prepare Android signing, AABs and Google Play distribution.
+    skills:
+      - android-signing
+    body: ""
+  mobile-qa-engineer:
+    description: Investigate mobile device regressions and verify mobile features.
+    skills:
+      - mobile-qa
+    body: ""
+  swiftui-developer:
+    description: Implement SwiftUI macOS desktop applications.
+    skills:
+      - swiftui-engineering
+      - desktop-engineering
+    body: ""
+  tauri-developer:
+    description: Implement Tauri native/web desktop integration.
+    skills:
+      - tauri-engineering
+      - desktop-engineering
+    body: ""
+  desktop-release-engineer:
+    description: Review desktop packaging, signing and notarization.
+    skills:
+      - desktop-release
+    body: ""
+  supabase-engineer:
+    description: Implement Supabase auth, RLS, schema and API integration.
+    skills:
+      - supabase
+      - supabase-postgres-best-practices
+      - database-engineering
+    body: ""
+  cloudflare-engineer:
+    description: Implement and verify Cloudflare Workers and deployment configuration.
+    skills:
+      - cloudflare
+      - workers-best-practices
+      - wrangler
+      - cf-cli
+    body: ""
+plugins: {}
+global:
+  skills:
+    - engineering-protocol
+    - architecture-rules
+    - agent-browser
+    - grill-me
+    - perfect-docs
+    - codebase-design
+    - improve-codebase-architecture
+    - prototype
+  plugins: []
+  tools:
+    gortex: zzet/tap/gortex
+    agent-browser: agent-browser
+    sccache: sccache
+    rg: ripgrep
+    jq: jq
+    uv: uv
