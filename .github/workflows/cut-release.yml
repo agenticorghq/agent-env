@@ -1,0 +1,156 @@
+name: Cut Release
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump mode (auto inspects commits since last tag; rc increments -rc.N)'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - rc
+      prerelease:
+        description: 'Publish as a release candidate prerelease (-rc.N)'
+        type: boolean
+        required: false
+        default: false
+      custom_version:
+        description: 'Optional explicit SemVer override (e.g. 1.0.0 or 2.0.0-rc.1)'
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: 'Preview computed version and changelog without committing, tagging, or releasing'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-env-cut-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      release_sha: ${{ steps.commit.outputs.release_sha }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - name: Compute next SemVer release
+        id: plan
+        shell: bash
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          pkg_ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          plan_json="$(node --experimental-strip-types scripts/next-version.ts \
+            --bump "$INPUT_BUMP" \
+            --prerelease "$INPUT_PRERELEASE" \
+            --custom-version "$INPUT_CUSTOM_VERSION" \
+            --current-version "$pkg_ver")"
+          echo "$plan_json"
+
+          version="$(echo "$plan_json" | jq -r '.version')"
+          tag="$(echo "$plan_json" | jq -r '.tag')"
+          prev_tag="$(echo "$plan_json" | jq -r '.previousTag // "none"')"
+          reason="$(echo "$plan_json" | jq -r '.reason')"
+          prerelease="$(echo "$plan_json" | jq -r '.prerelease')"
+          commit_count="$(echo "$plan_json" | jq -r '.commitCount')"
+
+          {
+            echo "## Cut Release Plan"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Branch | \`$GITHUB_REF_NAME\` |"
+            echo "| Previous tag | \`$prev_tag\` |"
+            echo "| Commits since previous tag | \`$commit_count\` |"
+            echo "| Computed version | \`$version\` |"
+            echo "| Tag | \`$tag\` |"
+            echo "| Prerelease | \`$prerelease\` |"
+            echo "| Reason | $reason |"
+            echo "| Dry run | \`$INPUT_DRY_RUN\` |"
+            echo ""
+            echo "### Commits included"
+            if [ "$prev_tag" != "none" ]; then
+              git log --oneline "$prev_tag..HEAD" | sed 's/^/- /'
+            else
+              git log --oneline -n 20 | sed 's/^/- /'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            echo "Dry run requested; stopping before committing or tagging."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists." >&2
+            exit 1
+          fi
+
+          if [ "$commit_count" -eq 0 ] && [ -z "$INPUT_CUSTOM_VERSION" ] && [[ "$reason" != promote* ]]; then
+            echo "::error::No new commits since $prev_tag. Use custom_version or merge changes before cutting a release." >&2
+            exit 1
+          fi
+
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+      - name: Bump version, commit, and push tag
+        id: commit
+        if: steps.plan.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          NEXT_VERSION: ${{ steps.plan.outputs.version }}
+          NEXT_TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          npm run release:bump -- "$NEXT_VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json catalog/agent-env.yml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): $NEXT_TAG"
+          fi
+          git tag -a "$NEXT_TAG" -m "Release $NEXT_TAG"
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME" "refs/tags/$NEXT_TAG"
+          release_sha="$(git rev-parse HEAD)"
+          echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
+          echo "Pushed $NEXT_TAG at $release_sha on branch $GITHUB_REF_NAME."
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/agent-env.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.tag }}
+      release_sha: ${{ needs.prepare.outputs.release_sha }}
+    secrets: inherit

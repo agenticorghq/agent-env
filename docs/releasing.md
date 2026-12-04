@@ -6,7 +6,33 @@ AgentEnv publishes multi-platform standalone binaries (**macOS ARM64**, **macOS 
 
 ## 1. Versioning & Publishing a Release
 
-Releases use SemVer tags (`vX.Y.Z` for stable, `vX.Y.Z-beta.1` / `vX.Y.Z-rc.1` for prereleases):
+Merges to `main` run CI only (never auto-releasing). Releases use SemVer tags (`vX.Y.Z` for stable, `vX.Y.Z-rc.N` for prereleases).
+
+### Recommended: 1-Click GitHub Action (**Cut Release**)
+
+Open **GitHub → Actions → Cut Release → Run workflow** (or via CLI `gh workflow run cut-release.yml`):
+
+| Input | Default | Behavior |
+| --- | --- | --- |
+| `bump` | `auto` | `auto` inspects commits since the last tag (`feat:` → minor, `fix:`/`chore:` → patch, `BREAKING CHANGE`/`!:` → minor on `0.x` or major on `>=1.0`); or pick explicit `patch`, `minor`, `major`, `rc`. |
+| `prerelease` | `false` | Publishes as `-rc.N` (e.g. `v0.2.0-rc.1` → `v0.2.0-rc.2`). Run again with `bump: auto` and `prerelease: false` to promote `v0.2.0-rc.2` → stable `v0.2.0`. |
+| `custom_version` | *(empty)* | Explicit SemVer override (e.g. `1.0.0` or `2.0.0-rc.1` on a `v2` staging branch). |
+| `dry_run` | `false` | Prints the computed version and included commits to the workflow summary without committing, tagging, or publishing. |
+
+Example CLI invocations:
+
+```sh
+# Preview the next release without publishing:
+gh workflow run cut-release.yml --repo agenticorghq/agent-env -f bump=auto -f dry_run=true
+
+# Cut the next stable release automatically from commits since the last tag:
+gh workflow run cut-release.yml --repo agenticorghq/agent-env -f bump=auto
+
+# Cut a release candidate (e.g. v0.2.0-rc.1, then v0.2.0-rc.2):
+gh workflow run cut-release.yml --repo agenticorghq/agent-env -f bump=rc
+```
+
+### Alternative: Manual Local Bump & Tag
 
 ```sh
 # Bump package.json, package-lock.json, and catalog/agent-env.yml together:
@@ -18,11 +44,11 @@ git tag -a v0.1.1 -m "Release v0.1.1"
 git push origin main v0.1.1
 ```
 
-What CI (`.github/workflows/agent-env.yml`) does on a `v*` tag push:
+What CI (`.github/workflows/agent-env.yml`, called directly on `v*` tag pushes or via `Cut Release`) does:
 
 1. **Test (`ubuntu-latest`):** verifies single-implementation guard, `package.json` / `catalog/agent-env.yml` / tag version parity, `npm run typecheck`, `npm test` (Node), `npm run test:bun` (pinned Bun), and `npm run test:sources`.
 2. **Build (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`):** compiles each standalone binary with the embedded SemVer version (`agent-env 0.1.1 (<short-sha>)`), signs & notarizes macOS binaries when Apple secrets are configured, runs the full smoke suite against the signed binary, and writes `.sha256` checksums.
-3. **Release:** verifies all 8 artifacts + SHA-256 checksums, publishes GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`), and creates the GitHub Release atomically (stable for `vX.Y.Z`, prerelease for `vX.Y.Z-*`) with auto-generated release notes.
+3. **Release:** verifies all 8 artifacts + SHA-256 checksums, publishes GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`), and creates the GitHub Release atomically (stable for `vX.Y.Z`, prerelease for `vX.Y.Z-*`) with categorized auto-generated release notes (`.github/release.yml`).
 
 ---
 
