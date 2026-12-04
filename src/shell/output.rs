@@ -52,7 +52,7 @@ pub fn render_list<T: ToTableRow>(ctx: &mut ExecutionContext, items: &[T]) -> Re
         .with(Style::blank())
         .with(Padding::new(0, 3, 0, 0))
         .with(Modify::new(Rows::new(1..)).with(Width::truncate(64).suffix("...")))
-        .with(Width::truncate(ctx.term_width).priority(PriorityMax::default()));
+        .with(Width::truncate(ctx.term_width).suffix("...").priority(PriorityMax::default()));
 
     writeln!(ctx.out(), "{table}")?;
     Ok(())
