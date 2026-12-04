@@ -138,19 +138,35 @@ repo/
 
 ---
 
-## Development & verification
+## Shell completion
 
-One Bun/TypeScript codebase (`src/agent-env/`) and one embedded catalog (`catalog/agent-env.yml`), compiled into a single standalone binary (~83 MB, no Bun/Node/Python required at runtime).
+Enable zero-network dynamic `<TAB>` completion for subcommands, profiles, personas, and skills:
 
 ```sh
-npm ci --ignore-scripts
-npm run typecheck
-npm test                           # Isolated regression tests on Node
-npm run test:bun                   # Same full test suite on pinned Bun 1.4.4 (real Bun.TOML.parse)
-npm run test:sources               # Verifies all pinned GitHub sources (network required)
-npm run test:vm                    # End-to-end Linux test in a disposable Ubuntu Lima VM (requires `limactl` + Bun 1.4.4; auto-cleaned)
-bun run src/agent-env/cli.ts --help
-bun run scripts/build-agent-env.ts  # Builds standalone binary into dist/ (requires Bun 1.4.4)
+# Bash (~/.bashrc)
+source <(COMPLETE=bash agent-env)
+
+# Zsh (~/.zshrc)
+source <(COMPLETE=zsh agent-env)
+
+# Fish (~/.config/fish/config.fish)
+COMPLETE=fish agent-env | source
 ```
 
-Commander (`15.1.0`) is pinned for CLI routing/usage and bundled into the standalone executable; `yaml`, TypeScript, and `@types/node` are development/build-time dependencies only (`catalog/agent-env.yml` is compiled directly into the standalone binary).
+You can also print the snippet via `agent-env completion <bash|zsh|fish>`.
+
+## Development & verification
+
+One Rust codebase (`src/` using `rust-cli-vsa` vertical slices) and one embedded catalog (`catalog/agent-env.yml`), compiled into a single stripped standalone binary (~4 MiB, no Bun/Node/Python required at runtime).
+
+```sh
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked -- --test-threads=1                              # Isolated unit, CLI, and hardening regression suite
+cargo test --locked --test source_smoke -- --ignored --nocapture     # Verifies all pinned GitHub sources (network required)
+cargo build --release --locked                                       # Builds standalone binary into target/release/agent-env
+node --experimental-strip-types scripts/installer-smoke.ts target/release/agent-env
+node --experimental-strip-types scripts/benchmark.ts
+node --experimental-strip-types scripts/test-lima-vm.ts              # Disposable Ubuntu Lima VM Linux E2E (requires limactl)
+```
+
+`catalog/agent-env.yml` and `catalog/skills/*/SKILL.md` are parsed at compile time in `build.rs` and embedded directly into the standalone binary (`serde_yaml` is a build-time dependency only).

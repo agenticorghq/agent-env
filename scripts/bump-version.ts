@@ -5,7 +5,7 @@ const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
 
 function resolveNextVersion(current: string, arg: string): string {
   const m = current.match(SEMVER_RE);
-  if (!m) throw new Error(`Current package.json version '${current}' is not valid SemVer`);
+  if (!m) throw new Error(`Current Cargo.toml version '${current}' is not valid SemVer`);
   const major = Number(m[1]);
   const minor = Number(m[2]);
   const patch = Number(m[3]);
@@ -21,39 +21,49 @@ function resolveNextVersion(current: string, arg: string): string {
 
 const arg = process.argv[2];
 if (!arg) {
-  console.error("Usage: npm run release:bump -- <patch|minor|major|X.Y.Z[-prerelease]>");
+  console.error("Usage: node --experimental-strip-types scripts/bump-version.ts <patch|minor|major|X.Y.Z[-prerelease]>");
   process.exit(2);
 }
 
 const root = process.cwd();
-const pkgPath = path.join(root, "package.json");
-const lockPath = path.join(root, "package-lock.json");
+const cargoTomlPath = path.join(root, "Cargo.toml");
+const cargoLockPath = path.join(root, "Cargo.lock");
 const catalogPath = path.join(root, "catalog/agent-env.yml");
 
-const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version: string; [k: string]: unknown };
-const next = resolveNextVersion(pkg.version, arg);
+const cargoToml = fs.readFileSync(cargoTomlPath, "utf8");
+const verMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+if (!verMatch) {
+  throw new Error("Could not find package version in Cargo.toml");
+}
+const current = verMatch[1];
+const next = resolveNextVersion(current, arg);
 
-pkg.version = next;
-fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+const updatedCargoToml = cargoToml.replace(/^version\s*=\s*"[^"]+"/m, `version = "${next}"`);
+fs.writeFileSync(cargoTomlPath, updatedCargoToml);
 
-if (fs.existsSync(lockPath)) {
-  const lock = JSON.parse(fs.readFileSync(lockPath, "utf8")) as {
-    version?: string;
-    packages?: Record<string, { version?: string }>;
-  };
-  lock.version = next;
-  if (lock.packages?.[""]) lock.packages[""].version = next;
-  fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
+if (fs.existsSync(cargoLockPath)) {
+  const lockRaw = fs.readFileSync(cargoLockPath, "utf8");
+  const updatedLock = lockRaw.replace(
+    /(\[\[package\]\]\nname = "agent-env"\nversion = ")[^"]+(")/,
+    `$1${next}$2`,
+  );
+  if (updatedLock === lockRaw && !lockRaw.includes(`name = "agent-env"\nversion = "${next}"`)) {
+    throw new Error("Could not update agent-env package version in Cargo.lock");
+  }
+  fs.writeFileSync(cargoLockPath, updatedLock);
 }
 
 const catalogRaw = fs.readFileSync(catalogPath, "utf8");
 const updatedCatalog = catalogRaw.replace(/^version:\s*["']?[^"'\n]+["']?/m, `version: "${next}"`);
-if (updatedCatalog === catalogRaw && !new RegExp(`^version:\\s*"${next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`, "m").test(catalogRaw)) {
+if (
+  updatedCatalog === catalogRaw &&
+  !new RegExp(`^version:\\s*"${next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`, "m").test(catalogRaw)
+) {
   throw new Error("Could not find top-level 'version:' field in catalog/agent-env.yml");
 }
 fs.writeFileSync(catalogPath, updatedCatalog);
 
-console.log(`Updated version to ${next} in package.json, package-lock.json, and catalog/agent-env.yml.`);
+console.log(`Updated version to ${next} in Cargo.toml, Cargo.lock, and catalog/agent-env.yml.`);
 console.log("");
 console.log("Next steps to publish a signed release:");
 console.log(`  git commit -am "chore(release): v${next}"`);
