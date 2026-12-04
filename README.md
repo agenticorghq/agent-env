@@ -61,6 +61,7 @@ agent-env catalog create    # Guided prompt for a full bundle
 
 - [Full CLI reference, catalog overlay & development](docs/reference.md)
 - [Releasing, versioning & Apple code signing](docs/releasing.md)
+- [Benchmarks & binary footprint](docs/benchmarks.md)
 - [Architecture](docs/architecture.md)
 - [Hardening & safety guarantees](docs/hardening.md)
 - [Contributing](CONTRIBUTING.md) & [Security Policy](SECURITY.md)
