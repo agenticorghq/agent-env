@@ -1,0 +1,243 @@
+use clap::Args;
+use serde_json::json;
+
+use crate::engine::model::parse_harness_list;
+use crate::engine::project::{
+    ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, inspect_project,
+    set_project_harnesses,
+};
+use crate::engine::sources::Sources;
+use crate::error::CliError;
+use crate::features::{load_active_catalog, print_apply_output, require_git_root};
+use crate::shell::context::ExecutionContext;
+use crate::shell::error::ShellError;
+use crate::shell::fs_tx::{recover, with_lock};
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Check read-only observed drift (exits 0 clean, 1 drift, 2 error)
+    #[arg(long, conflicts_with_all = ["validate", "dry_run", "harnesses"])]
+    pub check: bool,
+
+    /// Validate declarations and persisted recipe/inventory integrity
+    #[arg(long, conflicts_with_all = ["check", "dry_run", "harnesses"])]
+    pub validate: bool,
+
+    /// Preview planned file changes without mutating disk or running hooks
+    #[arg(long, conflicts_with_all = ["check", "validate"])]
+    pub dry_run: bool,
+
+    /// Limit generated files to selected harnesses: claude, codex, antigravity, or all
+    #[arg(long, value_name = "list", conflicts_with_all = ["check", "validate"])]
+    pub harnesses: Option<String>,
+
+    /// Skip post-apply Gortex tracking hook
+    #[arg(long)]
+    pub no_hooks: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Preview planned updates without mutating disk or running hooks
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip post-apply Gortex tracking hook
+    #[arg(long)]
+    pub no_hooks: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct InfoArgs {
+    /// Include live native agent inventory
+    #[arg(long)]
+    pub live: bool,
+}
+
+pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), CliError> {
+    if ctx.json && !(args.check || args.validate) {
+        return Err(
+            ShellError::usage("--json is only supported with --check or --validate").into(),
+        );
+    }
+    let root = require_git_root()?;
+    let catalog = load_active_catalog()?;
+
+    if args.check || args.validate {
+        let res = check_project(&root, &catalog, args.validate)?;
+        if args.validate {
+            if ctx.json {
+                ctx.write_json(&json!({ "root": res.root, "valid": true }))?;
+            } else if !ctx.quiet {
+                ctx.println_out("Repository declarations valid (no runtime checks).")?;
+            }
+            return Ok(());
+        }
+        if ctx.json {
+            ctx.write_json(&json!({
+                "root": res.root,
+                "clean": res.clean,
+                "drift": res.drift,
+            }))?;
+        } else if !ctx.quiet {
+            for c in &res.drift {
+                ctx.println_out(&format!("[{}] {}", c.status, c.path))?;
+            }
+            ctx.println_out(if res.clean {
+                "No observed repository file drift; native CLI/runtime discovery unverified."
+            } else {
+                "Repository drift detected."
+            })?;
+        }
+        return if res.clean { Ok(()) } else { Err(CliError::Drift) };
+    }
+
+    let mut sources = Sources::default();
+    let out = if let Some(ref raw_h) = args.harnesses {
+        let parsed = parse_harness_list(raw_h)?;
+        set_project_harnesses(
+            &root,
+            &catalog,
+            &parsed,
+            false,
+            args.dry_run,
+            args.no_hooks,
+            &mut sources,
+        )?
+    } else {
+        apply_project_with_hooks(
+            &root,
+            &catalog,
+            ApplyProjectOptions {
+                update: false,
+                dry_run: args.dry_run,
+                no_hooks: args.no_hooks,
+                ..Default::default()
+            },
+            &mut sources,
+        )?
+    };
+    print_apply_output(ctx, &out)?;
+    Ok(())
+}
+
+pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), CliError> {
+    let root = require_git_root()?;
+    let catalog = load_active_catalog()?;
+    let mut sources = Sources::default();
+    let out = apply_project_with_hooks(
+        &root,
+        &catalog,
+        ApplyProjectOptions {
+            update: true,
+            dry_run: args.dry_run,
+            no_hooks: args.no_hooks,
+            ..Default::default()
+        },
+        &mut sources,
+    )?;
+    print_apply_output(ctx, &out)?;
+    Ok(())
+}
+
+pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliError> {
+    let root = require_git_root()?;
+    let catalog = load_active_catalog()?;
+    let data = inspect_project(&root, &catalog, args.live)?;
+    if ctx.json {
+        ctx.write_json(&data)?;
+        return Ok(());
+    }
+    if ctx.quiet {
+        ctx.println_out(&data.root)?;
+        return Ok(());
+    }
+    ctx.println_out(&format!("AgentEnv repository: {}", data.root))?;
+    ctx.println_out(&format!("harnesses: {}", data.harnesses.join(", ")))?;
+    for p in &data.profiles {
+        let label = if p.profiles.is_empty() {
+            "external skills".to_string()
+        } else {
+            p.profiles.join(", ")
+        };
+        ctx.println_out(&format!(
+            "{}: {} | {} skills | {} specialists",
+            p.path,
+            label,
+            p.skills.len(),
+            p.specialists.len()
+        ))?;
+    }
+    for row in &data.files {
+        ctx.println_out(&format!("{:<12}{}", row.status, row.path))?;
+    }
+    for sk in &data.local_skills {
+        ctx.println_out(&format!(
+            "local skill {} ({}) [{}]",
+            sk.name, sk.path, sk.policy
+        ))?;
+    }
+    for p in &data.desired_plugins {
+        ctx.println_out(&format!(
+            "declared {} {} ({})",
+            p.plugin.agent, p.plugin.id, p.scope
+        ))?;
+    }
+    for (k, r) in &data.workspace_validations {
+        let err_suffix = r
+            .error
+            .as_deref()
+            .map(|e| format!(" {e}"))
+            .unwrap_or_default();
+        ctx.println_out(&format!("workspace {k} [{}]{err_suffix}", r.status))?;
+    }
+    for (k, r) in &data.native_receipts {
+        let prefix = if r.owned { "managed " } else { "observed " };
+        let ver = r.version.as_deref().unwrap_or("unknown");
+        let st = r.status.as_deref().unwrap_or("unverified");
+        ctx.println_out(&format!("{prefix}{k} v{ver} [{st}]"))?;
+    }
+    if let Some(ref live_rows) = data.live_native {
+        for r in live_rows {
+            let err_suffix = match &r.errors {
+                Some(errs) if !errs.is_empty() => {
+                    let joined: Vec<String> = errs
+                        .iter()
+                        .map(|e| {
+                            e.as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| e.to_string())
+                        })
+                        .collect();
+                    format!(" LOAD ERRORS: {}", joined.join("; "))
+                }
+                _ => String::new(),
+            };
+            let ident = r
+                .id
+                .as_deref()
+                .or(r.status.as_deref())
+                .unwrap_or("");
+            let own = r.ownership.as_deref().unwrap_or("");
+            let scope = r.scope.as_deref().unwrap_or("");
+            ctx.println_out(&format!("live {} {ident} {own} {scope}{err_suffix}", r.agent))?;
+        }
+    }
+    for d in &data.drift {
+        ctx.println_out(&format!("drift {} {}", d.path, d.status))?;
+    }
+    for p in &data.native_pending {
+        ctx.println_out(&format!("pending {p}"))?;
+    }
+    if data.live_native.is_none() {
+        ctx.println_out("Native inventories not queried. Use info --live.")?;
+    }
+    ctx.println_out(&data.inherited)?;
+    Ok(())
+}
+
+pub fn run_recover(_ctx: &mut ExecutionContext) -> Result<(), CliError> {
+    let root = require_git_root()?;
+    with_lock(&root, REPO_STATE, || recover(&root, REPO_STATE))?;
+    Ok(())
+}

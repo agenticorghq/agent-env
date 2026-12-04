@@ -1,0 +1,1314 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::engine::git_exclude::ensure_ignored;
+use crate::engine::model::{
+    ALL_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
+    active_harness_set, build_recipe, expand, is_all_harnesses, normalize_harnesses, stable_key,
+    validate_component, validate_id, validate_manifest, validate_manifest_value, validate_revision,
+    validate_source,
+};
+use crate::engine::plugins::{
+    LivePluginEntry, NativePluginReceipt, ValidationEntry, apply_plugins, assert_workspace_payloads,
+    live_plugins, plugin_pending, preflight_plugins, prune_workspace_validations,
+    validate_workspace_plugins, verify_plugin_sources, workspace_pending,
+};
+use crate::engine::render::{
+    DriftEntry, Lock, compile_repo, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
+};
+use crate::engine::sources::{Sources, head, repo_git};
+use crate::shell::error::ShellError;
+use crate::shell::exec::{CommandOptions, available, run_command};
+use crate::shell::fs_tx::{
+    Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
+    lstat, parse_json_file, read_json_or, safe_path, same_path, same_snap, snap_text, snapshot,
+    transaction, validate_relative, with_lock,
+};
+
+pub const SHARED_PATH: &str = ".agents/env.json";
+pub const LOCAL_PATH: &str = ".agents/env.local.json";
+pub const SHARED_LOCK: &str = ".agents/env.lock.json";
+pub const REPO_STATE: &str = ".agents/.state";
+pub const LOCAL_LOCK: &str = ".agents/.state/local.lock.json";
+
+pub fn git_root(cwd: &Path) -> Result<PathBuf, ShellError> {
+    // Fast path: walk ancestors for a standard `.git` directory when GIT_DIR/GIT_WORK_TREE are unset.
+    // Falls back to `git rev-parse --show-toplevel` for worktrees, submodules (`.git` file), or custom GIT_DIR.
+    if std::env::var_os("GIT_DIR").is_none() && std::env::var_os("GIT_WORK_TREE").is_none() {
+        let abs = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        for ancestor in abs.ancestors() {
+            let dot_git = ancestor.join(".git");
+            if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    return Ok(ancestor.to_path_buf());
+                }
+                break;
+            }
+        }
+    }
+    let out = repo_git(&["rev-parse", "--show-toplevel"], cwd)?;
+    let raw = String::from_utf8_lossy(&out).trim().to_string();
+    fs::canonicalize(&raw).map_err(ShellError::from)
+}
+
+pub struct ProjectState {
+    pub shared: Manifest,
+    pub local: Manifest,
+    pub shared_lock: Lock,
+    pub local_lock: Lock,
+    pub has_shared: bool,
+    pub has_local: bool,
+    pub inputs: BTreeMap<String, Snapshot>,
+}
+
+pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
+    check_pending(root, REPO_STATE)?;
+    let mut inputs: BTreeMap<String, Snapshot> = BTreeMap::new();
+
+    let mut read_val = |p: &str| -> Result<Option<Value>, ShellError> {
+        let s = snapshot(root, p)?;
+        inputs.insert(p.to_string(), s.clone());
+        let Some(entry) = s else {
+            return Ok(None);
+        };
+        if !matches!(entry, SnapshotEntry::File { .. }) {
+            return Err(ShellError::runtime(format!(
+                "Input must be a regular file: {p}"
+            )));
+        }
+        let text = snap_text(&Some(entry))?;
+        let label = safe_path(root, p)?.to_string_lossy().into_owned();
+        let val: Value = parse_json_file(&text, &label)?;
+        Ok(Some(val))
+    };
+
+    let shared = match read_val(SHARED_PATH)? {
+        Some(v) => validate_manifest_value(&v, false)?,
+        None => Manifest::empty(),
+    };
+    let local = match read_val(LOCAL_PATH)? {
+        Some(v) => validate_manifest_value(&v, true)?,
+        None => Manifest::empty(),
+    };
+    let shared_lock = match read_val(SHARED_LOCK)? {
+        Some(v) => validate_lock_value(&v, false)?,
+        None => empty_lock(),
+    };
+    let local_lock = match read_val(LOCAL_LOCK)? {
+        Some(v) => validate_lock_value(&v, false)?,
+        None => empty_lock(),
+    };
+
+    let has_shared = inputs.get(SHARED_PATH).is_some_and(|s| s.is_some());
+    let has_local = inputs.get(LOCAL_PATH).is_some_and(|s| s.is_some());
+    let has_shared_lock = inputs.get(SHARED_LOCK).is_some_and(|s| s.is_some());
+    let has_local_lock = inputs.get(LOCAL_LOCK).is_some_and(|s| s.is_some());
+
+    if !has_shared && has_shared_lock {
+        return Err(ShellError::runtime(
+            "Missing shared declaration with existing lock. Restore .agents/env.json; use an explicit empty declaration to remove resources.",
+        ));
+    }
+    if !has_local && has_local_lock {
+        return Err(ShellError::runtime(
+            "Missing local declaration with existing lock. Restore .agents/env.local.json; use an explicit empty declaration to remove resources.",
+        ));
+    }
+
+    for p in [
+        format!("{REPO_STATE}/native-plugins.json"),
+        format!("{REPO_STATE}/plugin-actions.json"),
+        format!("{REPO_STATE}/plugin-validations.json"),
+    ] {
+        inputs.insert(p.clone(), snapshot(root, &p)?);
+    }
+
+    for p in [
+        format!("{REPO_STATE}/native-plugins.json"),
+        format!("{REPO_STATE}/plugin-actions.json"),
+    ] {
+        if let Some(Some(entry)) = inputs.get(&p) {
+            let text = snap_text(&Some(entry.clone()))?;
+            let label = safe_path(root, &p)?.to_string_lossy().into_owned();
+            let data: Value = parse_json_file(&text, &label)?;
+            let entries = data
+                .as_object()
+                .and_then(|o| o.get("entries"))
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| ShellError::runtime(format!("Invalid native state: {p}")))?;
+            for entry_val in entries.values() {
+                let eo = entry_val
+                    .as_object()
+                    .ok_or_else(|| ShellError::runtime(format!("Invalid native state entry: {p}")))?;
+                let decl = if eo.get("scope").and_then(|v| v.as_str()) == Some("local") {
+                    LOCAL_PATH
+                } else {
+                    SHARED_PATH
+                };
+                if !inputs.get(decl).is_some_and(|s| s.is_some()) {
+                    return Err(ShellError::runtime(format!(
+                        "Missing declaration with recorded native ownership/intent: {decl}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(ProjectState {
+        shared,
+        local,
+        shared_lock,
+        local_lock,
+        has_shared,
+        has_local,
+        inputs,
+    })
+}
+
+pub fn resolve_recipe(
+    catalog: &Catalog,
+    m: &Manifest,
+    lock: &Lock,
+    local: bool,
+    update: bool,
+    prior_manifest: Option<&Manifest>,
+) -> Result<Recipe, ShellError> {
+    if !update
+        && let Some(ref rec_val) = lock.recipe
+            && lock.manifest == stable_key(m)? {
+                let rec: Recipe = serde_json::from_value(rec_val.clone())
+                    .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}")))?;
+                return Ok(rec);
+            }
+    if !m.is_nonempty() {
+        let mut empty_rec = build_recipe(catalog, m, local)?;
+        empty_rec.architecture = String::new();
+        return Ok(empty_rec);
+    }
+
+    if !update
+        && let (Some(rec_val), Some(prior_m)) = (&lock.recipe, prior_manifest)
+            && lock.manifest == stable_key(prior_m)? {
+                let prior_recipe: Recipe = serde_json::from_value(rec_val.clone())
+                    .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}")))?;
+                let prior_by_path: BTreeMap<&str, &RecipeScope> = prior_recipe
+                    .scopes
+                    .iter()
+                    .map(|s| (s.path.as_str(), s))
+                    .collect();
+
+                let scope_sig = |manifest: &Manifest, scope_path: &str| -> Result<String, ShellError> {
+                    let profiles = manifest
+                        .components
+                        .get(scope_path)
+                        .cloned()
+                        .unwrap_or_default();
+                    let skills: Vec<&DeclaredSkill> = manifest
+                        .skills
+                        .iter()
+                        .filter(|s| s.path == scope_path)
+                        .collect();
+                    stable_key(&json!({
+                        "profiles": profiles,
+                        "skills": skills,
+                    }))
+                };
+
+                let mut all_paths = BTreeSet::new();
+                for k in m.components.keys() {
+                    all_paths.insert(k.clone());
+                }
+                for s in &m.skills {
+                    all_paths.insert(s.path.clone());
+                }
+
+                let mut preserved_scopes: Vec<RecipeScope> = Vec::new();
+                let mut changed_manifest = Manifest::empty();
+                for scope_path in &all_paths {
+                    if let Some(prior_scope) = prior_by_path.get(scope_path.as_str())
+                        && scope_sig(m, scope_path)? == scope_sig(prior_m, scope_path)? {
+                            preserved_scopes.push((*prior_scope).clone());
+                            continue;
+                        }
+                    if let Some(profs) = m.components.get(scope_path) {
+                        changed_manifest
+                            .components
+                            .insert(scope_path.clone(), profs.clone());
+                    }
+                    for s in &m.skills {
+                        if s.path == *scope_path {
+                            changed_manifest.skills.push(s.clone());
+                        }
+                    }
+                }
+
+                let fresh_changed = if !changed_manifest.components.is_empty()
+                    || !changed_manifest.skills.is_empty()
+                {
+                    Some(build_recipe(catalog, &changed_manifest, local)?)
+                } else {
+                    None
+                };
+
+                let mut plugin_map: BTreeMap<String, NativePlugin> = BTreeMap::new();
+                let mut plugin_order: Vec<String> = Vec::new();
+                let mut add_plugin = |spec: &NativePlugin, label: &str| -> Result<(), ShellError> {
+                    let k = format!("{}:{}", spec.agent, spec.id);
+                    if let Some(existing) = plugin_map.get(&k) {
+                        if stable_key(existing)? != stable_key(spec)? {
+                            return Err(ShellError::runtime(format!(
+                                "{label} plugin conflicts with another declaration: {k}"
+                            )));
+                        }
+                    } else {
+                        plugin_map.insert(k.clone(), spec.clone());
+                        plugin_order.push(k);
+                    }
+                    Ok(())
+                };
+
+                let prior_manifest_keys: BTreeSet<String> = prior_m
+                    .plugins
+                    .iter()
+                    .map(|p| format!("{}:{}", p.agent, p.id))
+                    .collect();
+
+                for s in &preserved_scopes {
+                    let all_known = s.profiles.iter().all(|n| catalog.profiles.contains_key(n));
+                    if all_known {
+                        for pl in &expand(catalog, &s.profiles)?.plugins {
+                            if let Some(spec) = catalog.plugins.get(pl) {
+                                add_plugin(spec, "Profile")?;
+                            }
+                        }
+                    } else {
+                        for p in &prior_recipe.plugins {
+                            let pk = format!("{}:{}", p.agent, p.id);
+                            if !prior_manifest_keys.contains(&pk) {
+                                add_plugin(p, "Locked profile")?;
+                            }
+                        }
+                    }
+                }
+                if let Some(ref fc) = fresh_changed {
+                    for p in &fc.plugins {
+                        add_plugin(p, "Profile")?;
+                    }
+                }
+                for p in &m.plugins {
+                    add_plugin(p, "Manifest")?;
+                }
+
+                let harnesses = if local || is_all_harnesses(m.harnesses.as_deref()) {
+                    None
+                } else {
+                    Some(normalize_harnesses(m.harnesses.as_deref().unwrap())?)
+                };
+                let enabled_harnesses = active_harness_set(harnesses.as_deref());
+
+                let mut scopes = preserved_scopes;
+                if let Some(fc) = fresh_changed {
+                    scopes.extend(fc.scopes);
+                }
+                scopes.sort_by(|a, b| a.path.cmp(&b.path));
+
+                let plugins: Vec<NativePlugin> = plugin_order
+                    .into_iter()
+                    .filter_map(|k| plugin_map.remove(&k))
+                    .filter(|p| enabled_harnesses.contains(&p.agent))
+                    .collect();
+
+                return Ok(Recipe {
+                    version: prior_recipe.version,
+                    architecture: if local {
+                        String::new()
+                    } else if !prior_recipe.architecture.is_empty() {
+                        prior_recipe.architecture
+                    } else {
+                        catalog.architecture.clone().unwrap_or_default()
+                    },
+                    harnesses,
+                    scopes,
+                    plugins,
+                });
+            }
+
+    build_recipe(catalog, m, local)
+}
+
+pub fn validate_paths(root: &Path, manifest: &Manifest) -> Result<(), ShellError> {
+    let mut dirs = BTreeSet::new();
+    for k in manifest.components.keys() {
+        dirs.insert(k.clone());
+    }
+    for s in &manifest.skills {
+        dirs.insert(s.path.clone());
+    }
+    for p in dirs {
+        validate_component(&p)?;
+        if p != "." {
+            let q = safe_path(root, &format!("{p}/.agent-env-path-check"))?;
+            let d = q.parent().unwrap_or(root);
+            let st = lstat(d)?;
+            if !st.is_some_and(|s| s.is_dir() && !s.file_type().is_symlink()) {
+                return Err(ShellError::runtime(format!(
+                    "Component directory missing or unsafe: {p}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn op_preserving_mode(
+    root: &Path,
+    p: &str,
+    data: &str,
+    default_mode: u32,
+) -> Result<Op, ShellError> {
+    let before = snapshot(root, p)?;
+    let mode = match &before {
+        Some(SnapshotEntry::File { mode, .. }) => *mode,
+        _ => default_mode,
+    };
+    Ok(Op {
+        path: p.to_string(),
+        before,
+        after: file_snap(data.as_bytes(), mode),
+    })
+}
+
+pub fn project_drift(
+    root: &Path,
+    cur: &ProjectState,
+    sr: &Recipe,
+    lr: &Recipe,
+) -> Result<Vec<DriftEntry>, ShellError> {
+    let mut changes = Vec::new();
+    for (m, l, exists, label) in [
+        (&cur.shared, &cur.shared_lock, cur.has_shared, "shared"),
+        (&cur.local, &cur.local_lock, cur.has_local, "local"),
+    ] {
+        if exists && l.manifest != stable_key(m)? {
+            changes.push(DriftEntry {
+                path: label.to_string(),
+                status: "desired state changed or not applied".to_string(),
+            });
+        }
+        if l.schema == 1 {
+            changes.push(DriftEntry {
+                path: label.to_string(),
+                status: "legacy lock requires verified apply to migrate".to_string(),
+            });
+        }
+        changes.extend(drift(root, l)?);
+    }
+    for p in plugin_pending(root, &sr.plugins, &lr.plugins)?
+        .into_iter()
+        .chain(workspace_pending(root, &sr.plugins, &lr.plugins)?)
+    {
+        changes.push(DriftEntry {
+            path: p,
+            status: "native receipt/config pending".to_string(),
+        });
+    }
+    Ok(changes)
+}
+
+pub struct CheckResult {
+    pub root: String,
+    pub clean: bool,
+    pub drift: Vec<DriftEntry>,
+}
+
+pub fn check_project(
+    root: &Path,
+    catalog: &Catalog,
+    validate_only: bool,
+) -> Result<CheckResult, ShellError> {
+    let cur = read_project(root)?;
+    if !cur.has_shared && !cur.has_local {
+        return Err(ShellError::runtime(
+            "Repository not configured; run agent-env profile install <profile>",
+        ));
+    }
+    validate_paths(root, &cur.shared)?;
+    validate_paths(root, &cur.local)?;
+    let sr = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
+    let lr = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+    if validate_only {
+        return Ok(CheckResult {
+            root: root.to_string_lossy().into_owned(),
+            clean: true,
+            drift: Vec::new(),
+        });
+    }
+    let changes = project_drift(root, &cur, &sr, &lr)?;
+    Ok(CheckResult {
+        root: root.to_string_lossy().into_owned(),
+        clean: changes.is_empty(),
+        drift: changes,
+    })
+}
+
+#[derive(Default)]
+pub struct ApplyProjectOptions {
+    pub shared: Option<Manifest>,
+    pub local: Option<Manifest>,
+    pub update: bool,
+    pub dry_run: bool,
+    pub expected_inputs: Option<BTreeMap<String, Snapshot>>,
+    pub no_hooks: bool,
+}
+
+pub struct ApplyOutput {
+    pub file_lines: Vec<String>,
+    pub plugin_lines: Vec<String>,
+    pub summary: String,
+    pub warning: Option<String>,
+    pub hook_line: Option<String>,
+}
+
+pub fn apply_project(
+    root: &Path,
+    catalog: &Catalog,
+    options: ApplyProjectOptions,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    if let Some(ref exp) = options.expected_inputs {
+        assert_snapshots(root, exp)?;
+    }
+    let current = read_project(root)?;
+    let shared = options.shared.unwrap_or_else(|| current.shared.clone());
+    let local = options.local.unwrap_or_else(|| current.local.clone());
+    validate_manifest(&shared, false)?;
+    validate_manifest(&local, true)?;
+    let has_shared = current.has_shared || shared != current.shared || current.inputs.get(SHARED_PATH).is_some_and(|s| s.is_some());
+    let has_local = current.has_local || local != current.local || current.inputs.get(LOCAL_PATH).is_some_and(|s| s.is_some());
+    if !has_shared && !has_local {
+        return Err(ShellError::runtime(
+            "Repository not configured; run agent-env profile install <profile>",
+        ));
+    }
+    validate_paths(root, &shared)?;
+    validate_paths(root, &local)?;
+
+    let sr = resolve_recipe(
+        catalog,
+        &shared,
+        &current.shared_lock,
+        false,
+        options.update,
+        Some(&current.shared),
+    )?;
+    let lr = resolve_recipe(
+        catalog,
+        &local,
+        &current.local_lock,
+        true,
+        options.update,
+        Some(&current.local),
+    )?;
+    preflight_plugins(root, &sr.plugins, &lr.plugins)?;
+
+    let prefetched = verify_plugin_sources(root, &sr.plugins, &lr.plugins, sources)?;
+    let sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
+    let lw = compile_repo(
+        root,
+        &lr,
+        &current.local_lock,
+        sources,
+        true,
+        sr.harnesses.as_deref(),
+    )?;
+
+    for k in sw.keys() {
+        if lw.contains_key(k) || current.local_lock.files.contains_key(k) {
+            return Err(ShellError::runtime(format!(
+                "Shared/local generated path collision: {k}"
+            )));
+        }
+    }
+    for k in lw.keys() {
+        if current.shared_lock.files.contains_key(k) {
+            return Err(ShellError::runtime(format!(
+                "Local path collides with existing shared ownership: {k}"
+            )));
+        }
+    }
+
+    let sp = reconcile(root, &sw, &current.shared_lock, false)?;
+    let lp = reconcile(root, &lw, &current.local_lock, false)?;
+    let mut ops: Vec<Op> = Vec::new();
+    ops.extend(sp.operations);
+    ops.extend(lp.operations);
+
+    let shared_lock_obj = seal_lock(
+        stable_key(&shared)?,
+        Some(serde_json::to_value(&sr).map_err(|e| ShellError::runtime(e.to_string()))?),
+        sp.records,
+    )?;
+    let local_lock_obj = seal_lock(
+        stable_key(&local)?,
+        Some(serde_json::to_value(&lr).map_err(|e| ShellError::runtime(e.to_string()))?),
+        lp.records,
+    )?;
+
+    if has_shared {
+        ops.push(op_preserving_mode(
+            root,
+            SHARED_PATH,
+            &format_json_pretty(&shared)?,
+            0o644,
+        )?);
+        ops.push(op_preserving_mode(
+            root,
+            SHARED_LOCK,
+            &format_json_pretty(&shared_lock_obj)?,
+            0o644,
+        )?);
+    }
+    if has_local {
+        ops.push(Op {
+            path: LOCAL_PATH.to_string(),
+            before: snapshot(root, LOCAL_PATH)?,
+            after: file_snap(format_json_pretty(&local)?.as_bytes(), 0o600),
+        });
+        ops.push(Op {
+            path: LOCAL_LOCK.to_string(),
+            before: snapshot(root, LOCAL_LOCK)?,
+            after: file_snap(format_json_pretty(&local_lock_obj)?.as_bytes(), 0o600),
+        });
+    }
+
+    if options.dry_run {
+        let planned: Vec<&Op> = ops.iter().filter(|o| !same_snap(&o.before, &o.after)).collect();
+        let mut pending_native = plugin_pending(root, &sr.plugins, &lr.plugins)?;
+        pending_native.extend(workspace_pending(root, &sr.plugins, &lr.plugins)?);
+        let file_lines = planned
+            .iter()
+            .map(|o| {
+                let tag = if o.after.is_none() {
+                    "[-]"
+                } else if o.before.is_none() {
+                    "[+]"
+                } else {
+                    "[~]"
+                };
+                format!("{tag} {}", o.path)
+            })
+            .collect::<Vec<_>>();
+        let plugin_lines = pending_native
+            .iter()
+            .map(|p| format!("[plugin] {p}"))
+            .collect::<Vec<_>>();
+        let summary = if !planned.is_empty() || !pending_native.is_empty() {
+            format!(
+                "Dry run: {} file change(s) and {} native plugin action(s) planned; no files were modified.",
+                planned.len(),
+                pending_native.len()
+            )
+        } else {
+            "Dry run: repository already matches desired state.".to_string()
+        };
+        return Ok(ApplyOutput {
+            file_lines,
+            plugin_lines,
+            summary,
+            warning: None,
+            hook_line: None,
+        });
+    }
+
+    let mut observations = BTreeMap::new();
+    observations.extend(sp.observations);
+    observations.extend(lp.observations);
+    observations.extend(current.inputs);
+    if let Some(exp) = options.expected_inputs {
+        observations.extend(exp);
+    }
+    assert_snapshots(root, &observations)?;
+
+    let mut file_lines = Vec::new();
+    with_lock(root, REPO_STATE, || {
+        assert_snapshots(root, &observations)?;
+        let removals: BTreeSet<String> = ops
+            .iter()
+            .filter(|o| o.after.is_none())
+            .map(|o| o.path.clone())
+            .collect();
+        validate_workspace_plugins(root, &sr.plugins, &lr.plugins, &sw, &lw, &removals)?;
+        let lw_keys: Vec<String> = lw.keys().cloned().collect();
+        let sw_keys: Vec<String> = sw.keys().cloned().collect();
+        let prev_local_keys: Vec<String> = current.local_lock.files.keys().cloned().collect();
+        ensure_ignored(root, LOCAL_PATH, &lw_keys, &sw_keys, &prev_local_keys)?;
+
+        let validation_rel = format!("{REPO_STATE}/plugin-validations.json");
+        let file_inputs: BTreeMap<String, Snapshot> = observations
+            .iter()
+            .filter(|(p, _)| *p != &validation_rel)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        transaction(root, REPO_STATE, &ops, &file_inputs, || {
+            assert_workspace_payloads(root, &sr.plugins, &lr.plugins)?;
+            if !drift(root, &shared_lock_obj)?.is_empty() {
+                return Err(ShellError::runtime(
+                    "Shared package inventory changed during apply",
+                ));
+            }
+            if !drift(root, &local_lock_obj)?.is_empty() {
+                return Err(ShellError::runtime(
+                    "Local managed inventory changed during apply",
+                ));
+            }
+            Ok(())
+        })?;
+
+        prune_workspace_validations(root, &sr.plugins, &lr.plugins)?;
+        for o in ops.iter().filter(|o| !same_snap(&o.before, &o.after)) {
+            let tag = if o.after.is_none() {
+                "[-]"
+            } else if o.before.is_none() {
+                "[+]"
+            } else {
+                "[~]"
+            };
+            file_lines.push(format!("{tag} {}", o.path));
+        }
+        apply_plugins(root, &sr.plugins, &lr.plugins, &prefetched, sources)?;
+        Ok(())
+    })?;
+
+    Ok(ApplyOutput {
+        file_lines,
+        plugin_lines: Vec::new(),
+        summary: "Repository desired state applied. Native sessions need reload/restart; live skill discovery not tested.".to_string(),
+        warning: None,
+        hook_line: None,
+    })
+}
+
+pub fn apply_project_with_hooks(
+    root: &Path,
+    catalog: &Catalog,
+    options: ApplyProjectOptions,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let dry_run = options.dry_run;
+    let no_hooks = options.no_hooks;
+    let mut out = apply_project(root, catalog, options, sources)?;
+    if dry_run || no_hooks {
+        return Ok(out);
+    }
+    if available("gortex") {
+        let root_str = root.to_string_lossy().into_owned();
+        match run_command(
+            &["gortex", "track", &root_str],
+            root,
+            CommandOptions {
+                interactive: true,
+                timeout_ms: Some(300_000),
+                ..Default::default()
+            },
+        ) {
+            Ok(_) => {
+                out.hook_line =
+                    Some("Gortex tracking requested; graph readiness is not verified.".to_string());
+            }
+            Err(e) => {
+                out.warning = Some(format!(
+                    "WARNING: Gortex tracking failed (repository desired state was already applied): {e}"
+                ));
+            }
+        }
+    } else {
+        out.hook_line =
+            Some("Gortex not on PATH. Use agent-env machine apply to install it.".to_string());
+    }
+    Ok(out)
+}
+
+fn validate_plugin_agent(agent: &str, plugin_id: &str) -> Result<String, ShellError> {
+    if agent != "claude" && agent != "antigravity" {
+        return Err(ShellError::runtime(
+            "Codex native CLI cannot install project-scoped plugins; use portable skill install",
+        ));
+    }
+    if agent == "claude" {
+        let parts: Vec<&str> = plugin_id.split('@').collect();
+        if parts.len() != 2 {
+            return Err(ShellError::runtime("Use plugin@marketplace"));
+        }
+        validate_id(parts[0])?;
+        validate_id(parts[1])?;
+    } else {
+        validate_id(plugin_id)?;
+    }
+    Ok(agent.to_string())
+}
+
+pub fn install_project_profile(
+    root: &Path,
+    catalog: &Catalog,
+    raw_profile: &str,
+    raw_path: &str,
+    no_hooks: bool,
+    harnesses: Option<&[String]>,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = cur.shared.clone();
+    let target = validate_component(raw_path)?;
+    let profile_name = validate_id(raw_profile)?;
+    expand(catalog, std::slice::from_ref(&profile_name))?;
+    let entry = manifest.components.entry(target).or_default();
+    if !entry.contains(&profile_name) {
+        entry.push(profile_name);
+    }
+    if let Some(h) = harnesses {
+        let normalized = normalize_harnesses(h)?;
+        if is_all_harnesses(Some(&normalized)) {
+            manifest.harnesses = None;
+        } else {
+            manifest.harnesses = Some(normalized);
+        }
+    }
+    apply_project_with_hooks(
+        root,
+        catalog,
+        ApplyProjectOptions {
+            shared: Some(manifest),
+            expected_inputs: Some(cur.inputs),
+            no_hooks,
+            ..Default::default()
+        },
+        sources,
+    )
+}
+
+pub fn set_project_harnesses(
+    root: &Path,
+    catalog: &Catalog,
+    harnesses: &[String],
+    update: bool,
+    dry_run: bool,
+    no_hooks: bool,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    if !cur.has_shared && !cur.has_local {
+        return Err(ShellError::runtime(
+            "Repository not configured; run agent-env profile install <profile>",
+        ));
+    }
+    let mut manifest = cur.shared.clone();
+    let normalized = normalize_harnesses(harnesses)?;
+    if is_all_harnesses(Some(&normalized)) {
+        manifest.harnesses = None;
+    } else {
+        manifest.harnesses = Some(normalized);
+    }
+    apply_project_with_hooks(
+        root,
+        catalog,
+        ApplyProjectOptions {
+            shared: Some(manifest),
+            expected_inputs: Some(cur.inputs),
+            update,
+            dry_run,
+            no_hooks,
+            ..Default::default()
+        },
+        sources,
+    )
+}
+
+pub fn remove_project_profile(
+    root: &Path,
+    catalog: &Catalog,
+    raw_profile: &str,
+    raw_path: &str,
+    no_hooks: bool,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = cur.shared.clone();
+    let target = validate_component(raw_path)?;
+    let profile_name = validate_id(raw_profile)?;
+    let existing = manifest.components.get(&target).cloned().unwrap_or_default();
+    if !existing.contains(&profile_name) {
+        return Err(ShellError::runtime(format!(
+            "Profile not declared at {target}"
+        )));
+    }
+    let next: Vec<String> = existing
+        .into_iter()
+        .filter(|item| item != &profile_name)
+        .collect();
+    if next.is_empty() {
+        manifest.components.remove(&target);
+    } else {
+        manifest.components.insert(target, next);
+    }
+    apply_project_with_hooks(
+        root,
+        catalog,
+        ApplyProjectOptions {
+            shared: Some(manifest),
+            expected_inputs: Some(cur.inputs),
+            no_hooks,
+            ..Default::default()
+        },
+        sources,
+    )
+}
+
+pub struct InstallExternalSkillArgs<'a> {
+    pub repo: &'a str,
+    pub skill: &'a str,
+    pub source_path: &'a str,
+    pub revision: Option<&'a str>,
+    pub path: &'a str,
+    pub manual: bool,
+    pub local: bool,
+    pub no_hooks: bool,
+}
+
+pub fn install_external_skill(
+    root: &Path,
+    catalog: &Catalog,
+    args: InstallExternalSkillArgs<'_>,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = if args.local {
+        cur.local.clone()
+    } else {
+        cur.shared.clone()
+    };
+    let target = validate_component(args.path)?;
+    let repo = validate_source(args.repo)?;
+    let name = validate_id(args.skill)?;
+    validate_relative(args.source_path, false)?;
+    if manifest
+        .skills
+        .iter()
+        .any(|s| s.name == name && s.path == target)
+    {
+        return Err(ShellError::runtime("Skill already declared"));
+    }
+    let rev = match args.revision {
+        Some(r) => validate_revision(r)?,
+        None => head(&repo, Some(&sources.url_resolver()))?,
+    };
+    manifest.skills.push(DeclaredSkill {
+        name,
+        path: target,
+        policy: if args.manual { "manual" } else { "auto" }.to_string(),
+        git: GitSource {
+            repo,
+            revision: rev,
+            path: args.source_path.to_string(),
+        },
+    });
+    let mut opts = ApplyProjectOptions {
+        expected_inputs: Some(cur.inputs),
+        no_hooks: args.no_hooks,
+        ..Default::default()
+    };
+    if args.local {
+        opts.local = Some(manifest);
+    } else {
+        opts.shared = Some(manifest);
+    }
+    apply_project_with_hooks(root, catalog, opts, sources)
+}
+
+pub fn remove_external_skill(
+    root: &Path,
+    catalog: &Catalog,
+    name: &str,
+    path: &str,
+    local: bool,
+    no_hooks: bool,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = if local {
+        cur.local.clone()
+    } else {
+        cur.shared.clone()
+    };
+    let target = validate_component(path)?;
+    let safe_name = validate_id(name)?;
+    let before = manifest.skills.len();
+    manifest
+        .skills
+        .retain(|s| !(s.name == safe_name && s.path == target));
+    if manifest.skills.len() == before {
+        return Err(ShellError::runtime(
+            "External skill not declared (profile-owned skills are removed through their profile)",
+        ));
+    }
+    let mut opts = ApplyProjectOptions {
+        expected_inputs: Some(cur.inputs),
+        no_hooks,
+        ..Default::default()
+    };
+    if local {
+        opts.local = Some(manifest);
+    } else {
+        opts.shared = Some(manifest);
+    }
+    apply_project_with_hooks(root, catalog, opts, sources)
+}
+
+pub struct InstallProjectPluginArgs<'a> {
+    pub id: &'a str,
+    pub source: &'a str,
+    pub agent: &'a str,
+    pub source_path: Option<&'a str>,
+    pub revision: Option<&'a str>,
+    pub local: bool,
+    pub no_hooks: bool,
+}
+
+pub fn install_project_plugin(
+    root: &Path,
+    catalog: &Catalog,
+    args: InstallProjectPluginArgs<'_>,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = if args.local {
+        cur.local.clone()
+    } else {
+        cur.shared.clone()
+    };
+    let agent = validate_plugin_agent(args.agent, args.id)?;
+    let repo = validate_source(args.source)?;
+    if manifest
+        .plugins
+        .iter()
+        .any(|p| p.id == args.id && p.agent == agent)
+    {
+        return Err(ShellError::runtime("Plugin already declared"));
+    }
+    if agent == "claude" && args.source_path.is_some() {
+        return Err(ShellError::runtime(
+            "Claude source path comes from its marketplace",
+        ));
+    }
+    let rev = match args.revision {
+        Some(r) => validate_revision(r)?,
+        None => head(&repo, Some(&sources.url_resolver()))?,
+    };
+    let path = if agent == "antigravity" {
+        let p = args.source_path.unwrap_or(".");
+        validate_relative(p, true)?;
+        Some(p.to_string())
+    } else {
+        None
+    };
+    manifest.plugins.push(NativePlugin {
+        agent,
+        id: args.id.to_string(),
+        repo,
+        revision: rev,
+        path,
+    });
+    let mut opts = ApplyProjectOptions {
+        expected_inputs: Some(cur.inputs),
+        no_hooks: args.no_hooks,
+        ..Default::default()
+    };
+    if args.local {
+        opts.local = Some(manifest);
+    } else {
+        opts.shared = Some(manifest);
+    }
+    apply_project_with_hooks(root, catalog, opts, sources)
+}
+
+pub fn remove_project_plugin(
+    root: &Path,
+    catalog: &Catalog,
+    id: &str,
+    agent: &str,
+    local: bool,
+    no_hooks: bool,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let cur = read_project(root)?;
+    let mut manifest = if local {
+        cur.local.clone()
+    } else {
+        cur.shared.clone()
+    };
+    let agent_checked = validate_plugin_agent(agent, id)?;
+    let before = manifest.plugins.len();
+    manifest
+        .plugins
+        .retain(|p| !(p.id == id && p.agent == agent_checked));
+    if manifest.plugins.len() == before {
+        return Err(ShellError::runtime("Plugin is not declared by AgentEnv"));
+    }
+    let mut opts = ApplyProjectOptions {
+        expected_inputs: Some(cur.inputs),
+        no_hooks,
+        ..Default::default()
+    };
+    if local {
+        opts.local = Some(manifest);
+    } else {
+        opts.shared = Some(manifest);
+    }
+    apply_project_with_hooks(root, catalog, opts, sources)
+}
+
+// --- Inspection / Info ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileInventoryRow {
+    pub path: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileScopeSummary {
+    pub path: String,
+    pub profiles: Vec<String>,
+    pub skills: Vec<SkillSummary>,
+    pub specialists: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub name: String,
+    pub policy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopedPlugin {
+    #[serde(flatten)]
+    pub plugin: NativePlugin,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInspection {
+    pub root: String,
+    pub harnesses: Vec<String>,
+    pub profiles: Vec<ProfileScopeSummary>,
+    pub local_skills: Vec<DeclaredSkill>,
+    pub desired_plugins: Vec<ScopedPlugin>,
+    pub workspace_validations: BTreeMap<String, ValidationEntry>,
+    pub native_receipts: BTreeMap<String, NativePluginReceipt>,
+    pub live_native: Option<Vec<LivePluginEntry>>,
+    pub files: Vec<FileInventoryRow>,
+    pub drift: Vec<DriftEntry>,
+    pub native_pending: Vec<String>,
+    pub inherited: String,
+    pub configured: bool,
+}
+
+fn read_state_entries<T: serde::de::DeserializeOwned>(
+    root: &Path,
+    rel_path: &str,
+) -> Result<BTreeMap<String, T>, ShellError> {
+    let raw: Value = read_json_or(root, rel_path, json!({ "schema": 1, "entries": {} }))?;
+    let entries = raw
+        .as_object()
+        .and_then(|o| o.get("entries"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| ShellError::runtime(format!("Invalid native state: {rel_path}")))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        if !v.is_object() {
+            return Err(ShellError::runtime(format!(
+                "Invalid native state entry: {rel_path}"
+            )));
+        }
+        let parsed: T = serde_json::from_value(v.clone())
+            .map_err(|_| ShellError::runtime(format!("Invalid native state entry: {rel_path}")))?;
+        out.insert(k.clone(), parsed);
+    }
+    Ok(out)
+}
+
+fn inventory(
+    root: &Path,
+    prefixes: &[String],
+    managed: &BTreeMap<String, crate::engine::render::Receipt>,
+) -> Result<Vec<FileInventoryRow>, ShellError> {
+    let mut entries = Vec::new();
+    for prefix in prefixes {
+        let dir = safe_path(root, prefix)?;
+        let Some(st) = lstat(&dir)? else { continue };
+        if !st.is_dir() || st.file_type().is_symlink() {
+            continue;
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        for n in names {
+            let p = format!("{prefix}/{n}");
+            let p_slash = format!("{p}/");
+            let owned = managed
+                .iter()
+                .any(|(k, r)| (k == &p || k.starts_with(&p_slash)) && r.owned);
+            let known = managed
+                .keys()
+                .any(|k| k == &p || k.starts_with(&p_slash));
+            entries.push(FileInventoryRow {
+                path: p,
+                status: if owned {
+                    "managed"
+                } else if known {
+                    "observed"
+                } else {
+                    "unmanaged"
+                }
+                .to_string(),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+pub fn inspect_project(
+    root: &Path,
+    catalog: &Catalog,
+    live: bool,
+) -> Result<ProjectInspection, ShellError> {
+    let cur = read_project(root)?;
+    let s = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
+    let l = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+
+    let mut managed = cur.shared_lock.files.clone();
+    managed.extend(cur.local_lock.files.clone());
+
+    let mut prefixes = vec![
+        ".agents/skills".to_string(),
+        ".agents/library".to_string(),
+        ".agents/plugins".to_string(),
+        ".agents/agents".to_string(),
+        ".claude/skills".to_string(),
+        ".claude/agents".to_string(),
+        ".codex/agents".to_string(),
+    ];
+    let mut seen_prefixes: BTreeSet<String> = prefixes.iter().cloned().collect();
+    for scope in s.scopes.iter().chain(l.scopes.iter()) {
+        if scope.path != "." {
+            for p in [".agents/skills", ".agents/library", ".claude/skills"] {
+                let full = format!("{}/{p}", scope.path);
+                if seen_prefixes.insert(full.clone()) {
+                    prefixes.push(full);
+                }
+            }
+        }
+    }
+
+    let receipts: BTreeMap<String, NativePluginReceipt> =
+        read_state_entries(root, &format!("{REPO_STATE}/native-plugins.json"))?;
+    let workspace_validations: BTreeMap<String, ValidationEntry> =
+        read_state_entries(root, &format!("{REPO_STATE}/plugin-validations.json"))?;
+
+    let live_native = if live {
+        let rows = live_plugins(root)
+            .into_iter()
+            .map(|mut r| {
+                let installed = receipts.values().find(|p| {
+                    r.agent == p.spec.agent
+                        && r.id.as_deref() == Some(p.spec.id.as_str())
+                        && r.scope.as_deref() == Some(p.scope.as_str())
+                        && r.project_path
+                            .as_deref()
+                            .is_some_and(|pp| same_path(Path::new(pp), root))
+                });
+                r.ownership = Some(
+                    if installed.is_some_and(|p| p.owned) {
+                        "managed"
+                    } else if installed.is_some() {
+                        "observed"
+                    } else if r.status.is_some() {
+                        "unverified"
+                    } else {
+                        "unmanaged"
+                    }
+                    .to_string(),
+                );
+                r
+            })
+            .collect();
+        Some(rows)
+    } else {
+        None
+    };
+
+    let harnesses = s
+        .harnesses
+        .clone()
+        .unwrap_or_else(|| ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect());
+
+    let profiles = s
+        .scopes
+        .iter()
+        .map(|v| ProfileScopeSummary {
+            path: v.path.clone(),
+            profiles: v.profiles.clone(),
+            skills: v
+                .skills
+                .iter()
+                .map(|k| SkillSummary {
+                    name: k.name.clone(),
+                    policy: k.policy.clone(),
+                })
+                .collect(),
+            specialists: v.agents.iter().map(|a| a.name.clone()).collect(),
+        })
+        .collect();
+
+    let mut desired_plugins = Vec::new();
+    for p in &s.plugins {
+        desired_plugins.push(ScopedPlugin {
+            plugin: p.clone(),
+            scope: "project".to_string(),
+        });
+    }
+    for p in &l.plugins {
+        desired_plugins.push(ScopedPlugin {
+            plugin: p.clone(),
+            scope: "local".to_string(),
+        });
+    }
+
+    let drift_entries = project_drift(root, &cur, &s, &l)?;
+    let mut native_pending = plugin_pending(root, &s.plugins, &l.plugins)?;
+    native_pending.extend(workspace_pending(root, &s.plugins, &l.plugins)?);
+
+    Ok(ProjectInspection {
+        root: root.to_string_lossy().into_owned(),
+        harnesses,
+        profiles,
+        local_skills: cur.local.skills,
+        desired_plugins,
+        workspace_validations,
+        native_receipts: receipts,
+        live_native,
+        files: inventory(root, &prefixes, &managed)?,
+        drift: drift_entries,
+        native_pending,
+        inherited: "Machine configuration is separate; run agent-env machine info".to_string(),
+        configured: cur.has_shared || cur.has_local,
+    })
+}

@@ -63,12 +63,12 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          pkg_ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           plan_json="$(node --experimental-strip-types scripts/next-version.ts \
             --bump "$INPUT_BUMP" \
             --prerelease "$INPUT_PRERELEASE" \
             --custom-version "$INPUT_CUSTOM_VERSION" \
-            --current-version "$pkg_ver")"
+            --current-version "$cargo_ver")"
           echo "$plan_json"
 
           version="$(echo "$plan_json" | jq -r '.version')"
@@ -129,10 +129,10 @@ jobs:
           NEXT_TAG: ${{ steps.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          npm run release:bump -- "$NEXT_VERSION"
+          node --experimental-strip-types scripts/bump-version.ts "$NEXT_VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json package-lock.json catalog/agent-env.yml
+          git add Cargo.toml Cargo.lock catalog/agent-env.yml
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): $NEXT_TAG"
           fi

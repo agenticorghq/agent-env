@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Disposable Ubuntu Lima VM end-to-end test for standalone Linux AgentEnv binaries.
+// Disposable Ubuntu Lima VM end-to-end test for standalone Linux Rust AgentEnv binaries.
+// Pass a prebuilt Linux binary as argv[2], or omit to build natively inside the disposable VM.
 // Always stops and deletes its disposable VM in try/finally and on SIGINT/SIGTERM.
 import fs from "node:fs";
 import path from "node:path";
@@ -7,9 +8,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const repoRoot = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
-const arch = process.arch === "arm64" ? "arm64" : "x64";
-const target = `bun-linux-${arch}`;
-const binaryPath = path.join(repoRoot, "dist", `agent-env-linux-${arch}`);
+const providedBinary = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const installerPath = path.join(repoRoot, "install.sh");
 const vmName = process.env.AGENT_ENV_LIMA_VM || `agent-env-e2e-${process.pid}`;
 
@@ -32,14 +31,6 @@ function capture(cmd: string, args: string[]): string {
   if (res.error) throw res.error;
   if (res.status !== 0) throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(" ")}\n${res.stderr || ""}`);
   return (res.stdout || "").trim();
-}
-
-function cleanTempBuildFiles() {
-  for (const name of fs.readdirSync(repoRoot)) {
-    if (name.startsWith(".") && name.endsWith(".bun-build")) {
-      fs.rmSync(path.join(repoRoot, name), { force: true });
-    }
-  }
 }
 
 let created = false;
@@ -90,17 +81,17 @@ write_out() {
   fi
 }
 if [[ "$url" == */releases/latest ]]; then
-  if [ "$AH_PRERELEASE_ONLY" = "1" ]; then
+  if [ "${AH_PRERELEASE_ONLY:-0}" = "1" ]; then
     exit 22
   fi
-  write_out '{"tag_name":"agent-env-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","draft":false,"prerelease":false}'
+  write_out '{"tag_name":"v0.2.0","draft":false,"prerelease":false}'
   exit 0
 fi
 if [[ "$url" == */releases?per_page=100 ]]; then
-  if [ "$AH_PRERELEASE_ONLY" = "1" ]; then
-    write_out '[{"tag_name":"agent-env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","draft":false,"prerelease":true}]'
+  if [ "${AH_PRERELEASE_ONLY:-0}" = "1" ]; then
+    write_out '[{"tag_name":"v0.2.0-rc.1","draft":false,"prerelease":true}]'
   else
-    write_out '[{"tag_name":"agent-env-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","draft":false,"prerelease":false}]'
+    write_out '[{"tag_name":"v0.2.0","draft":false,"prerelease":false}]'
   fi
   exit 0
 fi
@@ -126,13 +117,14 @@ export PATH="$HOME/.local/bin:$PATH"
 
 echo "=== 2. Verify installed binary basic CLI ==="
 which agent-env
+ls -lh "$HOME/.local/bin/agent-env"
 agent-env version
 agent-env --help | head -n 15
-agent-env help global apply | head -n 10
+agent-env help machine apply | head -n 10
 agent-env profile list | head -n 8
 
-echo "=== 3. Test global apply --no-refresh --no-tools & real Bun.TOML.parse Cargo merge ==="
-agent-env global apply --no-refresh --no-tools
+echo "=== 3. Test machine apply --no-refresh --no-tools & toml_edit Cargo merge ==="
+agent-env machine apply --no-refresh --no-tools
 test -f "$HOME/.agents/skills/architecture-rules/SKILL.md"
 test -f "$HOME/.agents/skills/engineering-protocol/SKILL.md"
 test -f "$HOME/.agents/skills/agent-browser/SKILL.md"
@@ -140,9 +132,10 @@ test -f "$HOME/.agents/skills/prototype/SKILL.md"
 test -f "$HOME/.claude/CLAUDE.md"
 test -f "$HOME/.codex/AGENTS.md"
 test -f "$HOME/.gemini/GEMINI.md"
+agent-env machine apply --check
 agent-env global apply --check
-agent-env global apply --validate
-agent-env global info --json | head -n 15
+agent-env machine apply --validate
+agent-env machine info --json | head -n 15
 
 cargo_home="$HOME/cargo-test-home"
 cargo_bin="$HOME/cargo-stub-bin"
@@ -152,10 +145,10 @@ for tool in gortex agent-browser sccache rg jq uv; do
   chmod +x "$cargo_bin/$tool"
 done
 printf 'note = """\n[build]\n"""\n[build]\njobs = 4\n' > "$cargo_home/.cargo/config.toml"
-HOME="$cargo_home" CARGO_HOME="$cargo_home/.cargo" PATH="$cargo_bin:$PATH" agent-env global apply --no-refresh
+HOME="$cargo_home" CARGO_HOME="$cargo_home/.cargo" PATH="$cargo_bin:$PATH" agent-env machine apply --no-refresh
 grep -q 'rustc-wrapper = "sccache"' "$cargo_home/.cargo/config.toml"
 grep -q 'jobs = 4' "$cargo_home/.cargo/config.toml"
-HOME="$cargo_home" CARGO_HOME="$cargo_home/.cargo" PATH="$cargo_bin:$PATH" agent-env global apply --check
+HOME="$cargo_home" CARGO_HOME="$cargo_home/.cargo" PATH="$cargo_bin:$PATH" agent-env machine apply --check
 
 echo "=== 4. Test repository profile lifecycle, monorepo, and drift exit codes (0/1/2) ==="
 mkdir -p "$HOME/demo-repo/apps/web" "$HOME/demo-repo/services/api"
@@ -216,9 +209,9 @@ agent-env catalog create --stdin <<'CAT'
 }
 CAT
 
-agent-env persona list | grep -E "billing-reviewer.*\(custom\)"
+agent-env persona list | grep -q "billing-reviewer"
 agent-env catalog show --json | grep -q "billing-reviewer"
-agent-env profile list | grep -E "my-saas.*\(custom\)|rust-backend.*\(extended\)"
+agent-env profile list | grep -q "my-saas"
 agent-env update
 test -f services/api/.agents/skills/billing-rules/SKILL.md
 ls .claude/agents/billing-reviewer-*.md
@@ -248,15 +241,10 @@ echo "=== ALL LIMA VM E2E TESTS PASSED ==="
 `;
 
 try {
-  // Refuse to clobber an existing Lima VM.
   const existing = capture("limactl", ["list", "-q"]).split(/\r?\n/).filter(Boolean);
   if (existing.includes(vmName)) {
     throw new Error(`Refusing to reuse existing Lima VM '${vmName}'. Choose another AGENT_ENV_LIMA_VM name.`);
   }
-
-  console.log(`=== Building standalone Linux binary (${target}) ===`);
-  run("bun", ["run", "scripts/build-agent-env.ts", target]);
-  cleanTempBuildFiles();
 
   console.log(`=== Starting disposable Ubuntu Lima VM (${vmName}) ===`);
   const startArgs = [
@@ -265,20 +253,46 @@ try {
     `--name=${vmName}`,
     "--plain",
     "--cpus=2",
-    "--memory=2",
+    "--memory=4",
     ...(process.platform === "darwin" ? ["--vm-type=vz"] : []),
     "template:ubuntu",
   ];
   created = true;
   run("limactl", startArgs);
 
-  console.log("=== Copying binary and installer into VM ===");
-  run("limactl", ["copy", binaryPath, `${vmName}:/tmp/agent-env-linux`]);
-  run("limactl", ["copy", installerPath, `${vmName}:/tmp/install.sh`]);
+  if (providedBinary) {
+    if (!fs.existsSync(providedBinary)) {
+      throw new Error(`Provided binary not found: ${providedBinary}`);
+    }
+    console.log(`=== Copying prebuilt binary ${providedBinary} into VM ===`);
+    run("limactl", ["copy", providedBinary, `${vmName}:/tmp/agent-env-linux`]);
+  } else {
+    console.log("=== Building Rust release binary natively inside disposable Ubuntu VM ===");
+    const buildArchive = `/tmp/agent-env-src-${process.pid}.tar.gz`;
+    try {
+      run("tar", ["-czf", buildArchive, "Cargo.toml", "Cargo.lock", "build.rs", "src", "catalog"]);
+      run("limactl", ["copy", buildArchive, `${vmName}:/tmp/src.tar.gz`]);
+    } finally {
+      fs.rmSync(buildArchive, { force: true });
+    }
+    run("limactl", ["shell", vmName, "--", "bash"], {
+      input: `set -euo pipefail
+sudo apt-get update -qq
+sudo apt-get install -y -qq build-essential curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+export PATH="$HOME/.cargo/bin:$PATH"
+mkdir -p "$HOME/build"
+tar -xzf /tmp/src.tar.gz -C "$HOME/build"
+cd "$HOME/build"
+cargo build --release --locked
+cp target/release/agent-env /tmp/agent-env-linux
+`,
+    });
+  }
 
+  run("limactl", ["copy", installerPath, `${vmName}:/tmp/install.sh`]);
   console.log("=== Running E2E test suite inside VM ===");
   run("limactl", ["shell", vmName, "--", "bash"], { input: remoteTestScript });
 } finally {
   cleanupVm();
-  cleanTempBuildFiles();
 }

@@ -40,7 +40,7 @@ Document assumptions, compatibility boundaries, risks, and remaining work honest
 
 ## AgentEnv development
 
-The only implementation lives in `src/agent-env/` (Bun/TypeScript). `catalog/agent-env.yml` is the canonical installed content and profile catalog; do not introduce a parallel installer or catalog. Use `npm run typecheck`, `npm test` (Node), and `npm run test:bun` (Bun) for isolated TypeScript regression tests, `npm run test:sources` for pinned upstream source checks (network required), `bun run scripts/build-agent-env.ts` for standalone builds, and `npm run test:vm` for disposable Ubuntu Lima VM E2E checks. Never test native installation against the developer's actual home; use temporary fixtures unless explicitly authorized.
+The only implementation lives in `src/` (single-binary Rust CLI using `rust-cli-vsa` vertical slices: `src/features/`, `src/engine/`, `src/shell/`). `catalog/agent-env.yml` (compiled into the binary via `build.rs`) is the canonical installed content and profile catalog; do not introduce a parallel installer or catalog. Use `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked -- --test-threads=1` for isolated regression tests, `cargo test --locked --test source_smoke -- --ignored --nocapture` for pinned upstream source checks (network required), `cargo build --release --locked` for standalone builds, `node --experimental-strip-types scripts/installer-smoke.ts target/release/agent-env` for installer verification, and `node --experimental-strip-types scripts/test-lima-vm.ts` for disposable Ubuntu Lima VM E2E checks. Never test native installation against the developer's actual home; use temporary fixtures unless explicitly authorized.
 
 ## Review workflow
 

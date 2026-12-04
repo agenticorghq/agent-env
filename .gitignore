@@ -9,6 +9,7 @@ env.local.json
 *.log
 
 # AgentEnv build and test outputs
+/target/
 /dist/
 /node_modules/
 node_modules.bun

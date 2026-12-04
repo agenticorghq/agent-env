@@ -3,11 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-const defaultBin = path.resolve(`dist/agent-env-${process.platform}-${process.arch}`);
+const defaultBin = path.resolve("target/release/agent-env");
 const bin = path.resolve(process.argv[2] || defaultBin);
 
 if (!fs.existsSync(bin)) {
-  console.error(`Standalone binary not found at ${bin}. Run 'bun run scripts/build-agent-env.ts' first.`);
+  console.error(`Standalone binary not found at ${bin}. Run 'cargo build --release --locked' first.`);
   process.exit(2);
 }
 

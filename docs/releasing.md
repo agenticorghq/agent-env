@@ -35,8 +35,8 @@ gh workflow run cut-release.yml --repo agenticorghq/agent-env -f bump=rc
 ### Alternative: Manual Local Bump & Tag
 
 ```sh
-# Bump package.json, package-lock.json, and catalog/agent-env.yml together:
-npm run release:bump -- patch       # 0.1.0 -> 0.1.1 (or: minor, major, 0.2.0-beta.1)
+# Bump Cargo.toml, Cargo.lock, and catalog/agent-env.yml together:
+node --experimental-strip-types scripts/bump-version.ts patch  # 0.1.0 -> 0.1.1 (or: minor, major, 0.2.0-rc.1)
 
 # Commit, tag, and push to trigger CI, signing, notarization, attestations, and GitHub Release:
 git commit -am "chore(release): v0.1.1"
@@ -46,8 +46,8 @@ git push origin main v0.1.1
 
 What CI (`.github/workflows/agent-env.yml`, called directly on `v*` tag pushes or via `Cut Release`) does:
 
-1. **Test (`ubuntu-latest`):** verifies single-implementation guard, `package.json` / `catalog/agent-env.yml` / tag version parity, `npm run typecheck`, `npm test` (Node), `npm run test:bun` (pinned Bun), and `npm run test:sources`.
-2. **Build (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`):** compiles each standalone binary with the embedded SemVer version (`agent-env 0.1.1 (<short-sha>)`), signs & notarizes macOS binaries when Apple secrets are configured, runs the full smoke suite against the signed binary, and writes `.sha256` checksums.
+1. **Test (`ubuntu-latest`):** verifies single-implementation guard, `Cargo.toml` / `Cargo.lock` / `catalog/agent-env.yml` / tag version parity, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and `cargo test --locked --test source_smoke -- --ignored`.
+2. **Build (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`):** compiles each stripped standalone Rust binary with the embedded SemVer version (`agent-env 0.1.1 (<tag-or-sha>)`), signs & notarizes macOS binaries with strict zero-JIT Hardened Runtime when Apple secrets are configured, runs the full smoke suite against the signed binary, and writes `.sha256` checksums.
 3. **Release:** verifies all 8 artifacts + SHA-256 checksums, publishes GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`), and creates the GitHub Release atomically (stable for `vX.Y.Z`, prerelease for `vX.Y.Z-*`) with categorized auto-generated release notes (`.github/release.yml`).
 
 ---
@@ -137,7 +137,7 @@ gh attestation verify ~/.local/bin/agent-env --repo agenticorghq/agent-env
 If your `Developer ID Application` certificate is in your local login keychain:
 
 ```sh
-bun run scripts/build-agent-env.ts bun-darwin-arm64
+cargo build --release --locked
 APPLE_TEAM_ID=YOURTEAMID APPLE_DEV_ID=you@example.com APPLE_DEV_PASSWORD=xxxx-xxxx-xxxx-xxxx \
-  ./scripts/sign-macos.sh dist/agent-env-darwin-arm64
+  ./scripts/sign-macos.sh target/release/agent-env
 ```

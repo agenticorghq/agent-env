@@ -28,17 +28,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.release_tag || '' }}
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22.16.0'
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: .bun-version
+      - name: Ensure Rust stable toolchain and clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component clippy
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+          cargo --version
       - name: Verify single-implementation source tree
         shell: bash
         run: |
           set -euo pipefail
-          if git ls-files | grep -E '(^|/)[^/]+\.py$|^(pyproject\.toml|requirements\.lock|apply|reconcile\.sh|scripts/bootstrap\.sh|scripts/test\.sh|\.github/workflows/ci\.yml)$|^(src/agent_hub|configs|manifests|vendor|skills|examples)/'; then
+          if git ls-files | grep -E '(^|/)[^/]+\.py$|^(pyproject\.toml|requirements\.lock|package\.json|package-lock\.json|tsconfig\.json|\.bun-version|apply|reconcile\.sh|scripts/bootstrap\.sh|scripts/test\.sh|scripts/build-agent-env\.ts|\.github/workflows/ci\.yml)$|^(src/agent_hub|src/agent-env|tests/agent-env|configs|manifests|vendor|skills|examples)/'; then
             echo 'Unexpected legacy implementation or duplicate catalog files.' >&2
             exit 1
           fi
@@ -51,32 +58,37 @@ jobs:
           set -euo pipefail
           sh -n install.sh
           bash -n scripts/sign-macos.sh
-          pkg_ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          lock_ver="$(awk '/^\[\[package\]\]/{p=1;next} p && /^name = "agent-env"/{m=1;next} m && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock)"
           cat_ver="$(sed -n 's/^version:[[:space:]]*["'\'']\{0,1\}\([^"'\''[:space:]]*\)["'\'']\{0,1\}.*/\1/p' catalog/agent-env.yml | head -n 1)"
-          if [ "$pkg_ver" != "$cat_ver" ]; then
-            echo "Version mismatch: package.json ($pkg_ver) != catalog/agent-env.yml ($cat_ver)" >&2
+          if [ "$cargo_ver" != "$cat_ver" ]; then
+            echo "Version mismatch: Cargo.toml ($cargo_ver) != catalog/agent-env.yml ($cat_ver)" >&2
+            exit 1
+          fi
+          if [ "$cargo_ver" != "$lock_ver" ]; then
+            echo "Version mismatch: Cargo.toml ($cargo_ver) != Cargo.lock ($lock_ver)" >&2
             exit 1
           fi
           if [ "$REF_TYPE" = "tag" ]; then
             if ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
-              echo "Invalid release tag '$REF_NAME'; expected SemVer (e.g. v0.1.0 or v0.2.0-beta.1)." >&2
+              echo "Invalid release tag '$REF_NAME'; expected SemVer (e.g. v0.2.0 or v0.2.0-rc.1)." >&2
               exit 1
             fi
-            if [ "$REF_NAME" != "v$pkg_ver" ]; then
-              echo "Tag '$REF_NAME' does not match package.json/catalog version 'v$pkg_ver'. Run 'npm run release:bump -- ${REF_NAME#v}' first." >&2
+            if [ "$REF_NAME" != "v$cargo_ver" ]; then
+              echo "Tag '$REF_NAME' does not match Cargo.toml/catalog version 'v$cargo_ver'. Run 'node --experimental-strip-types scripts/bump-version.ts ${REF_NAME#v}' first." >&2
               exit 1
             fi
           fi
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run test:bun
+      - name: Clippy lint check
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked -- --test-threads=1
       - name: Verify pinned upstream sources (with retry)
         shell: bash
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if npm run test:sources; then
+            if cargo test --locked --test source_smoke -- --ignored --nocapture; then
               exit 0
             fi
             [ "$attempt" -lt 3 ] && sleep 5
@@ -88,10 +100,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-latest, target: bun-linux-x64}
-          - {runner: ubuntu-24.04-arm, target: bun-linux-arm64}
-          - {runner: macos-15-intel, target: bun-darwin-x64}
-          - {runner: macos-15, target: bun-darwin-arm64}
+          - {runner: ubuntu-latest, target: linux-x64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
+          - {runner: macos-15-intel, target: darwin-x64}
+          - {runner: macos-15, target: darwin-arm64}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,17 +112,42 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22.16.0'
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: .bun-version
-      - run: bun --version
-      - run: npm ci --ignore-scripts
-      - name: Build standalone binary
+      - name: Ensure Rust stable toolchain and C linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = "Linux" ] && ! command -v cc >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq build-essential
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Build standalone Rust binary
+        shell: bash
         env:
+          TARGET: ${{ matrix.target }}
           BUILD_SHA: ${{ inputs.release_sha || github.sha }}
           BUILD_REF_TYPE: ${{ inputs.release_tag != '' && 'tag' || github.ref_type }}
           BUILD_REF_NAME: ${{ inputs.release_tag || github.ref_name }}
-        run: GITHUB_SHA="$BUILD_SHA" GITHUB_REF_TYPE="$BUILD_REF_TYPE" GITHUB_REF_NAME="$BUILD_REF_NAME" bun run scripts/build-agent-env.ts "${{ matrix.target }}"
+        run: |
+          set -euo pipefail
+          if [ "$BUILD_REF_TYPE" = "tag" ]; then
+            release_label="$BUILD_REF_NAME"
+          else
+            release_label="${BUILD_SHA:0:12}"
+          fi
+          AGENT_ENV_BUILD_RELEASE="$release_label" cargo build --release --locked
+          mkdir -p dist
+          cp target/release/agent-env "dist/agent-env-$TARGET"
+          chmod 755 "dist/agent-env-$TARGET"
+          ls -lh "dist/agent-env-$TARGET"
       - name: Sign & notarize macOS binary
         if: runner.os == 'macOS' && github.event_name != 'pull_request' && (inputs.release_tag != '' || github.ref_type == 'tag' || github.ref == 'refs/heads/preview')
         shell: bash
@@ -130,7 +167,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          bin="dist/agent-env-${TARGET#bun-}"
+          bin="dist/agent-env-$TARGET"
           if [ -n "${BUILD_CERTIFICATE_BASE64:-}" ]; then
             bash scripts/sign-macos.sh "$bin"
           elif [ "$REF_TYPE" = "tag" ] && [ "${REQUIRE_APPLE_SIGNING:-}" = "true" ]; then
@@ -141,13 +178,15 @@ jobs:
           fi
       - name: Standalone binary and installer smoke
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          name="agent-env-${TARGET#bun-}"
+          name="agent-env-$TARGET"
           bin="$PWD/dist/$name"
           "$bin" version
           "$bin" profile list
-          node --experimental-strip-types tests/agent-env/installer-smoke.ts "$bin"
+          node --experimental-strip-types scripts/installer-smoke.ts "$bin"
           temp="$(mktemp -d)"
           trap 'rm -rf "$temp"' EXIT
           cd "$temp"
@@ -177,7 +216,7 @@ jobs:
           HOME="$temp/home" "$bin" machine apply --check
           HOME="$temp/home" "$bin" global apply --check
           HOME="$temp/home" "$bin" machine apply --validate
-          # Exercise real Bun.TOML.parse Cargo merge path on the compiled standalone binary.
+          # Exercise lossless toml_edit Cargo merge path on the compiled standalone binary.
           mkdir -p "$temp/cargo-home/.cargo" "$temp/stub-bin"
           for tool in gortex agent-browser sccache rg jq uv; do
             printf '#!/bin/sh\nexit 0\n' > "$temp/stub-bin/$tool"
@@ -202,8 +241,6 @@ jobs:
           else
             sha256sum "dist/$name" | awk '{print $1}' > "dist/$name.sha256"
           fi
-        env:
-          TARGET: ${{ matrix.target }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
@@ -221,11 +258,6 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.release_tag || '' }}
-          sparse-checkout: .bun-version
-          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -263,11 +295,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun_version="$(tr -d '[:space:]' < .bun-version)"
           if [ "$HAS_APPLE_CERT" = "true" ] && [ "$HAS_APPLE_NOTARY" = "true" ]; then
-            signing_note="macOS binaries signed (Developer ID Application + Hardened Runtime) and Apple-notarized."
+            signing_note="macOS binaries signed (Developer ID Application + strict zero-JIT Hardened Runtime) and Apple-notarized."
           elif [ "$HAS_APPLE_CERT" = "true" ]; then
-            signing_note="macOS binaries signed (Developer ID Application + Hardened Runtime); notarization secrets not configured."
+            signing_note="macOS binaries signed (Developer ID Application + strict zero-JIT Hardened Runtime); notarization secrets not configured."
           else
             signing_note="macOS binaries unsigned (configure Apple Developer secrets per docs/releasing.md to enable signing & notarization)."
           fi
@@ -287,7 +318,7 @@ jobs:
             title="AgentEnv preview ${TARGET_SHA:0:8}"
           fi
 
-          footer_notes="Built with Bun $bun_version from commit \`${TARGET_SHA:0:12}\`. $signing_note Verify provenance with \`gh attestation verify <binary> --repo $GITHUB_REPOSITORY\`."
+          footer_notes="Native single-binary Rust build from commit \`${TARGET_SHA:0:12}\`. $signing_note Verify provenance with \`gh attestation verify <binary> --repo $GITHUB_REPOSITORY\`."
 
           # Delete any interrupted/incomplete draft releases for this tag by ID.
           draft_ids="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$tag" 'add | map(select(.draft == true and .tag_name == $tag)) | .[].id')"

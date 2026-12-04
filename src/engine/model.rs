@@ -1,0 +1,965 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::shell::error::ShellError;
+use crate::shell::fs_tx::{sha256_hex, validate_relative};
+
+pub const ALL_HARNESSES: [&str; 3] = ["claude", "codex", "antigravity"];
+
+static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,95}$").unwrap());
+static COMP_SEG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$").unwrap());
+static SOURCE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$").unwrap());
+static REV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").unwrap());
+static CONTROL_CHARS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]").unwrap());
+static MARKER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<!--\s*agent-env:(?:begin|end)\s*-->").unwrap());
+static FORMULA_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_.@+/-]*$").unwrap());
+static FRONTMATTER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n|$)").unwrap());
+static FM_NAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?m)^name:\s*['"]?([a-z0-9_-]+)['"]?\s*$"#).unwrap());
+
+pub static MANAGED_REPO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|AGENTS\.md|CLAUDE\.md)$").unwrap()
+});
+pub static MANAGED_HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\.agents/skills/.+|\.claude/(?:skills/.+|CLAUDE\.md)|\.codex/AGENTS\.md|\.gemini/(?:GEMINI\.md|config/skills/.+|config/plugins/.+|antigravity-cli/skills/.+)|\.agent-env/library/.+)$").unwrap()
+});
+
+const FORBIDDEN_PROTO_KEYS: [&str; 9] = [
+    "__proto__",
+    "constructor",
+    "prototype",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitSource {
+    pub repo: String,
+    pub revision: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    pub policy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclaredSkill {
+    pub name: String,
+    pub path: String,
+    pub policy: String,
+    pub git: GitSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePlugin {
+    pub agent: String,
+    pub id: String,
+    pub repo: String,
+    pub revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<Vec<String>>,
+    pub components: BTreeMap<String, Vec<String>>,
+    pub skills: Vec<DeclaredSkill>,
+    pub plugins: Vec<NativePlugin>,
+}
+
+impl Manifest {
+    pub fn empty() -> Self {
+        Self {
+            schema: 1,
+            harnesses: None,
+            components: BTreeMap::new(),
+            skills: Vec::new(),
+            plugins: Vec::new(),
+        }
+    }
+
+    pub fn is_nonempty(&self) -> bool {
+        !self.components.is_empty() || !self.skills.is_empty() || !self.plugins.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecialistSpec {
+    pub description: String,
+    pub skills: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Specialist {
+    pub name: String,
+    pub description: String,
+    pub skills: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSpec {
+    pub description: String,
+    pub extends: Vec<String>,
+    pub skills: Vec<String>,
+    pub agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OverlayMeta {
+    pub custom_profiles: BTreeSet<String>,
+    pub extended_profiles: BTreeSet<String>,
+    pub custom_specialists: BTreeSet<String>,
+    pub extended_specialists: BTreeSet<String>,
+    pub custom_skills: BTreeSet<String>,
+    pub overridden_skills: BTreeSet<String>,
+    pub custom_plugins: BTreeSet<String>,
+    pub overridden_plugins: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalCatalogSection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<Vec<String>>,
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+    pub tools: Vec<[String; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<u32>,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    pub global: GlobalCatalogSection,
+    pub skills: BTreeMap<String, Skill>,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, NativePlugin>,
+    pub specialists: BTreeMap<String, SpecialistSpec>,
+    pub profiles: BTreeMap<String, ProfileSpec>,
+    #[serde(skip)]
+    pub overlay: OverlayMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeScope {
+    pub path: String,
+    pub profiles: Vec<String>,
+    pub skills: Vec<Skill>,
+    pub agents: Vec<Specialist>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    pub version: String,
+    pub architecture: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<Vec<String>>,
+    pub scopes: Vec<RecipeScope>,
+    pub plugins: Vec<NativePlugin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalRecipe {
+    pub version: String,
+    pub architecture: String,
+    pub protocol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<Vec<String>>,
+    pub skills: Vec<Skill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<NativePlugin>,
+    pub tools: Vec<[String; 2]>,
+}
+
+pub struct ParsedFrontmatter {
+    pub header: String,
+    pub body: String,
+    pub name: Option<String>,
+}
+
+pub fn built_in_catalog() -> Catalog {
+    const RAW: &str = include_str!(concat!(env!("OUT_DIR"), "/built_in_catalog.json"));
+    serde_json::from_str(RAW).expect("embedded built-in catalog JSON must be valid")
+}
+
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                out.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn stable_key<T: Serialize>(value: &T) -> Result<String, ShellError> {
+    let val = serde_json::to_value(value)
+        .map_err(|e| ShellError::runtime(format!("Failed to serialize key: {e}")))?;
+    let canon = canonicalize_json(&val);
+    let raw = serde_json::to_string(&canon)
+        .map_err(|e| ShellError::runtime(format!("Failed to stringify canonical key: {e}")))?;
+    Ok(sha256_hex(raw.as_bytes()))
+}
+
+pub fn parse_frontmatter(raw: &str) -> Option<ParsedFrontmatter> {
+    let caps = FRONTMATTER_RE.captures(raw)?;
+    let full = caps.get(0)?;
+    let header = caps.get(1)?.as_str().to_string();
+    let body = raw[full.end()..].to_string();
+    let name = FM_NAME_RE
+        .captures(&header)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string());
+    Some(ParsedFrontmatter { header, body, name })
+}
+
+pub fn validate_id(v: &str) -> Result<String, ShellError> {
+    if !ID_RE.is_match(v) || v == "constructor" || v == "__proto__" {
+        return Err(ShellError::runtime(format!("Invalid identifier: {v}")));
+    }
+    if v.starts_with("agent-env-local-") {
+        return Err(ShellError::runtime(
+            "The agent-env-local- prefix is reserved for local adapters",
+        ));
+    }
+    Ok(v.to_string())
+}
+
+pub fn validate_component(v: &str) -> Result<String, ShellError> {
+    validate_relative(v, true)?;
+    if v != "." {
+        for seg in v.split('/') {
+            if seg.starts_with('.')
+                || FORBIDDEN_PROTO_KEYS.contains(&seg)
+                || !COMP_SEG_RE.is_match(seg)
+            {
+                return Err(ShellError::runtime(format!("Invalid component path: {v}")));
+            }
+        }
+    }
+    Ok(v.to_string())
+}
+
+pub fn validate_source(v: &str) -> Result<String, ShellError> {
+    if !SOURCE_RE.is_match(v) {
+        return Err(ShellError::runtime("Use a GitHub owner/repository source"));
+    }
+    Ok(v.to_string())
+}
+
+pub fn validate_revision(v: &str) -> Result<String, ShellError> {
+    if !REV_RE.is_match(v) {
+        return Err(ShellError::runtime("Pin a full Git commit SHA"));
+    }
+    Ok(v.to_string())
+}
+
+pub fn assert_no_control_chars(text: &str, label: &str) -> Result<(), ShellError> {
+    if CONTROL_CHARS_RE.is_match(text) {
+        return Err(ShellError::runtime(format!(
+            "Invalid control characters in {label}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn assert_no_markers(text: &str, label: &str) -> Result<(), ShellError> {
+    if MARKER_RE.is_match(text) {
+        return Err(ShellError::runtime(format!(
+            "Disallowed AgentEnv marker in {label}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn assert_single_line_safe(text: &str, label: &str) -> Result<(), ShellError> {
+    assert_no_control_chars(text, label)?;
+    if text.contains('\r') || text.contains('\n') {
+        return Err(ShellError::runtime(format!(
+            "Newlines are not allowed in {label}"
+        )));
+    }
+    assert_no_markers(text, label)
+}
+
+pub fn is_valid_formula(formula: &str) -> bool {
+    FORMULA_RE.is_match(formula) && !formula.contains("..")
+}
+
+pub fn normalize_harnesses(raw: &[String]) -> Result<Vec<String>, ShellError> {
+    if raw.is_empty() {
+        return Err(ShellError::runtime(
+            "Harnesses must be a non-empty array of: claude, codex, antigravity",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for item in raw {
+        let mapped = if item == "agy" {
+            "antigravity"
+        } else {
+            item.as_str()
+        };
+        if !ALL_HARNESSES.contains(&mapped) {
+            return Err(ShellError::runtime(format!(
+                "Invalid harness '{item}'; expected one of: claude, codex, antigravity"
+            )));
+        }
+        seen.insert(mapped);
+    }
+    Ok(ALL_HARNESSES
+        .iter()
+        .filter(|h| seen.contains(**h))
+        .map(|h| (*h).to_string())
+        .collect())
+}
+
+pub fn parse_harness_list(raw: &str) -> Result<Vec<String>, ShellError> {
+    let parts: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(ShellError::runtime(
+            "Expected at least one harness: claude, codex, antigravity, or all",
+        ));
+    }
+    if parts.iter().any(|p| p == "all") {
+        if parts.len() != 1 {
+            return Err(ShellError::runtime(
+                "Cannot combine 'all' with individual harness names",
+            ));
+        }
+        return Ok(ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect());
+    }
+    normalize_harnesses(&parts)
+}
+
+pub fn is_all_harnesses(harnesses: Option<&[String]>) -> bool {
+    match harnesses {
+        None => true,
+        Some(list) => normalize_harnesses(list)
+            .map(|n| n.len() == ALL_HARNESSES.len())
+            .unwrap_or(false),
+    }
+}
+
+pub fn active_harness_set(harnesses: Option<&[String]>) -> BTreeSet<String> {
+    match harnesses {
+        Some(list) if !list.is_empty() => list.iter().cloned().collect(),
+        _ => ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect(),
+    }
+}
+
+pub fn validate_plugin(p: &NativePlugin) -> Result<(), ShellError> {
+    if p.agent != "claude" && p.agent != "antigravity" {
+        return Err(ShellError::runtime(
+            "No project-native Codex plugin installer; use skill install or native configuration explicitly",
+        ));
+    }
+    validate_source(&p.repo)?;
+    validate_revision(&p.revision)?;
+    if p.agent == "claude" {
+        let parts: Vec<&str> = p.id.split('@').collect();
+        if parts.len() != 2 {
+            return Err(ShellError::runtime("Use plugin@marketplace"));
+        }
+        validate_id(parts[0])?;
+        validate_id(parts[1])?;
+        if p.path.is_some() {
+            return Err(ShellError::runtime(
+                "Claude plugin path is defined by its marketplace",
+            ));
+        }
+    } else {
+        validate_id(&p.id)?;
+        let rel = p
+            .path
+            .as_deref()
+            .ok_or_else(|| ShellError::runtime("Antigravity plugin requires path"))?;
+        validate_relative(rel, true)?;
+    }
+    Ok(())
+}
+
+pub fn validate_skill(s: &Skill) -> Result<(), ShellError> {
+    validate_id(&s.name)?;
+    if !matches!(s.policy.as_str(), "auto" | "manual" | "private") {
+        return Err(ShellError::runtime("Invalid skill recipe policy"));
+    }
+    match (&s.git, &s.files) {
+        (Some(git), None) => {
+            validate_source(&git.repo)?;
+            validate_revision(&git.revision)?;
+            validate_relative(&git.path, false)?;
+        }
+        (None, Some(files)) => {
+            let skill_md = files
+                .get("SKILL.md")
+                .ok_or_else(|| ShellError::runtime("Missing inline SKILL.md"))?;
+            for p in files.keys() {
+                validate_relative(p, false)?;
+            }
+            let fm = parse_frontmatter(skill_md).ok_or_else(|| {
+                ShellError::runtime(format!(
+                    "Inline SKILL.md requires YAML frontmatter: {}",
+                    s.name
+                ))
+            })?;
+            if fm.name.as_deref() != Some(s.name.as_str()) {
+                return Err(ShellError::runtime(format!(
+                    "Inline SKILL.md frontmatter name mismatch: {}",
+                    s.name
+                )));
+            }
+        }
+        _ => return Err(ShellError::runtime("Invalid skill recipe fields")),
+    }
+    Ok(())
+}
+
+pub fn validate_manifest_value(raw: &Value, local: bool) -> Result<Manifest, ShellError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ShellError::runtime("Invalid AgentEnv manifest"))?;
+    if obj.get("schema").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(ShellError::runtime("Invalid AgentEnv manifest"));
+    }
+    let allowed = ["schema", "harnesses", "components", "skills", "plugins"];
+    if !obj.keys().all(|k| allowed.contains(&k.as_str())) {
+        return Err(ShellError::runtime("Invalid AgentEnv manifest"));
+    }
+    if !obj.get("components").is_some_and(|v| v.is_object())
+        || !obj.get("skills").is_some_and(|v| v.is_array())
+        || !obj.get("plugins").is_some_and(|v| v.is_array())
+    {
+        return Err(ShellError::runtime(
+            "Manifest needs components, skills, plugins",
+        ));
+    }
+    let manifest: Manifest = serde_json::from_value(raw.clone())
+        .map_err(|e| ShellError::runtime(format!("Invalid AgentEnv manifest: {e}")))?;
+    validate_manifest(&manifest, local)?;
+    Ok(manifest)
+}
+
+pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
+    if m.schema != 1 {
+        return Err(ShellError::runtime("Invalid AgentEnv manifest"));
+    }
+    if let Some(h) = &m.harnesses {
+        if local {
+            return Err(ShellError::runtime(
+                "Harness selection belongs in shared .agents/env.json, not local override",
+            ));
+        }
+        normalize_harnesses(h)?;
+    }
+    if local && !m.components.is_empty() {
+        return Err(ShellError::runtime(
+            "Local override supports external skills/plugins only",
+        ));
+    }
+    for (p, names) in &m.components {
+        validate_component(p)?;
+        let uniq: BTreeSet<&String> = names.iter().collect();
+        if names.is_empty() || uniq.len() != names.len() {
+            return Err(ShellError::runtime(format!("Invalid profile list: {p}")));
+        }
+        for n in names {
+            validate_id(n)?;
+        }
+    }
+    let mut seen_skills = BTreeSet::new();
+    for s in &m.skills {
+        validate_id(&s.name)?;
+        validate_component(&s.path)?;
+        if !matches!(s.policy.as_str(), "auto" | "manual" | "private") {
+            return Err(ShellError::runtime("Invalid skill loading policy"));
+        }
+        validate_source(&s.git.repo)?;
+        validate_revision(&s.git.revision)?;
+        validate_relative(&s.git.path, false)?;
+        let k = format!("{}:{}", s.path, s.name);
+        if !seen_skills.insert(k.clone()) {
+            return Err(ShellError::runtime(format!("Duplicate skill: {k}")));
+        }
+    }
+    let mut seen_plugins = BTreeSet::new();
+    for p in &m.plugins {
+        validate_plugin(p)?;
+        let k = format!("{}:{}", p.agent, p.id);
+        if !seen_plugins.insert(k.clone()) {
+            return Err(ShellError::runtime(format!("Duplicate plugin: {k}")));
+        }
+    }
+    Ok(())
+}
+
+pub struct ExpandedProfile {
+    pub profiles: Vec<String>,
+    pub skills: Vec<String>,
+    pub agents: Vec<String>,
+    pub plugins: Vec<String>,
+}
+
+pub fn expand(catalog: &Catalog, names: &[String]) -> Result<ExpandedProfile, ShellError> {
+    let mut visited = Vec::new();
+    let mut visited_set = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut skills = Vec::new();
+    let mut skills_set = BTreeSet::new();
+    let mut agents = Vec::new();
+    let mut agents_set = BTreeSet::new();
+    let mut plugins = Vec::new();
+    let mut plugins_set = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        catalog: &Catalog,
+        name: &str,
+        visited: &mut Vec<String>,
+        visited_set: &mut BTreeSet<String>,
+        active: &mut BTreeSet<String>,
+        skills: &mut Vec<String>,
+        skills_set: &mut BTreeSet<String>,
+        agents: &mut Vec<String>,
+        agents_set: &mut BTreeSet<String>,
+        plugins: &mut Vec<String>,
+        plugins_set: &mut BTreeSet<String>,
+    ) -> Result<(), ShellError> {
+        validate_id(name)?;
+        if active.contains(name) {
+            return Err(ShellError::runtime(format!("Profile cycle: {name}")));
+        }
+        if visited_set.contains(name) {
+            return Ok(());
+        }
+        let p = catalog
+            .profiles
+            .get(name)
+            .ok_or_else(|| ShellError::runtime(format!("Unknown profile: {name}")))?;
+        active.insert(name.to_string());
+        for parent in &p.extends {
+            visit(
+                catalog,
+                parent,
+                visited,
+                visited_set,
+                active,
+                skills,
+                skills_set,
+                agents,
+                agents_set,
+                plugins,
+                plugins_set,
+            )?;
+        }
+        active.remove(name);
+        visited_set.insert(name.to_string());
+        visited.push(name.to_string());
+        for s in &p.skills {
+            if !catalog.skills.contains_key(s) {
+                return Err(ShellError::runtime(format!("Unknown skill: {s}")));
+            }
+            if skills_set.insert(s.clone()) {
+                skills.push(s.clone());
+            }
+        }
+        for a in &p.agents {
+            if !catalog.specialists.contains_key(a) {
+                return Err(ShellError::runtime(format!("Unknown specialist: {a}")));
+            }
+            if agents_set.insert(a.clone()) {
+                agents.push(a.clone());
+            }
+        }
+        for pl in &p.plugins {
+            if !catalog.plugins.contains_key(pl) {
+                return Err(ShellError::runtime(format!("Unknown plugin: {pl}")));
+            }
+            if plugins_set.insert(pl.clone()) {
+                plugins.push(pl.clone());
+            }
+        }
+        Ok(())
+    }
+
+    for n in names {
+        visit(
+            catalog,
+            n,
+            &mut visited,
+            &mut visited_set,
+            &mut active,
+            &mut skills,
+            &mut skills_set,
+            &mut agents,
+            &mut agents_set,
+            &mut plugins,
+            &mut plugins_set,
+        )?;
+    }
+
+    Ok(ExpandedProfile {
+        profiles: visited,
+        skills,
+        agents,
+        plugins,
+    })
+}
+
+pub fn build_recipe(
+    catalog: &Catalog,
+    manifest: &Manifest,
+    local: bool,
+) -> Result<Recipe, ShellError> {
+    validate_manifest(manifest, local)?;
+    let mut scopes: BTreeMap<String, RecipeScope> = BTreeMap::new();
+    let mut plugin_map: BTreeMap<String, NativePlugin> = BTreeMap::new();
+
+    let mut add_plugin = |spec: &NativePlugin, label: &str| -> Result<(), ShellError> {
+        validate_plugin(spec)?;
+        let k = format!("{}:{}", spec.agent, spec.id);
+        if let Some(existing) = plugin_map.get(&k) {
+            if stable_key(existing)? != stable_key(spec)? {
+                return Err(ShellError::runtime(format!(
+                    "{label} plugin conflicts with another declaration: {k}"
+                )));
+            }
+        } else {
+            plugin_map.insert(k, spec.clone());
+        }
+        Ok(())
+    };
+
+    for (scope_path, names) in &manifest.components {
+        let p = expand(catalog, names)?;
+        let scope = scopes
+            .entry(scope_path.clone())
+            .or_insert_with(|| RecipeScope {
+                path: scope_path.clone(),
+                profiles: Vec::new(),
+                skills: Vec::new(),
+                agents: Vec::new(),
+            });
+        scope.profiles = p.profiles;
+        scope.skills = p
+            .skills
+            .iter()
+            .map(|s| catalog.skills[s].clone())
+            .collect();
+        scope.agents = p
+            .agents
+            .iter()
+            .map(|name| {
+                let spec = &catalog.specialists[name];
+                Specialist {
+                    name: name.clone(),
+                    description: spec.description.clone(),
+                    skills: spec.skills.clone(),
+                    body: spec.body.clone(),
+                }
+            })
+            .collect();
+        for pl in &p.plugins {
+            add_plugin(&catalog.plugins[pl], "Profile")?;
+        }
+    }
+
+    for p in &manifest.plugins {
+        add_plugin(p, "Manifest")?;
+    }
+
+    for s in &manifest.skills {
+        let scope = scopes
+            .entry(s.path.clone())
+            .or_insert_with(|| RecipeScope {
+                path: s.path.clone(),
+                profiles: Vec::new(),
+                skills: Vec::new(),
+                agents: Vec::new(),
+            });
+        let spec = Skill {
+            name: s.name.clone(),
+            policy: s.policy.clone(),
+            git: Some(s.git.clone()),
+            files: None,
+        };
+        if let Some(existing) = scope.skills.iter().find(|v| v.name == s.name) {
+            if stable_key(existing)? != stable_key(&spec)? {
+                return Err(ShellError::runtime(format!(
+                    "External skill conflicts with profile: {}",
+                    s.name
+                )));
+            }
+        } else {
+            scope.skills.push(spec);
+        }
+    }
+
+    for scope in scopes.values() {
+        for agent in &scope.agents {
+            for dep in &agent.skills {
+                if !scope.skills.iter().any(|s| s.name == *dep) {
+                    return Err(ShellError::runtime(format!(
+                        "Missing specialist dependency: {dep}"
+                    )));
+                }
+            }
+        }
+    }
+
+    let harnesses = if local || is_all_harnesses(manifest.harnesses.as_deref()) {
+        None
+    } else {
+        Some(normalize_harnesses(
+            manifest.harnesses.as_deref().unwrap_or(&[]),
+        )?)
+    };
+    let enabled = active_harness_set(harnesses.as_deref());
+    let filtered_plugins: Vec<NativePlugin> = plugin_map
+        .into_values()
+        .filter(|p| enabled.contains(&p.agent))
+        .collect();
+
+    Ok(Recipe {
+        version: catalog.version.clone(),
+        architecture: if local {
+            String::new()
+        } else {
+            catalog.architecture.clone().unwrap_or_default()
+        },
+        harnesses,
+        scopes: scopes.into_values().collect(),
+        plugins: filtered_plugins,
+    })
+}
+
+pub fn posix_join(a: &str, b: &str) -> String {
+    if a.is_empty() || a == "." {
+        b.to_string()
+    } else if b.is_empty() || b == "." {
+        a.to_string()
+    } else {
+        format!("{}/{}", a.trim_end_matches('/'), b.trim_start_matches('/'))
+    }
+}
+
+pub fn posix_dirname(p: &str) -> &str {
+    match p.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir,
+        _ => ".",
+    }
+}
+
+pub fn posix_relative(from: &str, to: &str) -> String {
+    let f: Vec<&str> = if from == "." || from.is_empty() {
+        Vec::new()
+    } else {
+        from.split('/').filter(|s| !s.is_empty() && *s != ".").collect()
+    };
+    let t: Vec<&str> = if to == "." || to.is_empty() {
+        Vec::new()
+    } else {
+        to.split('/').filter(|s| !s.is_empty() && *s != ".").collect()
+    };
+    let mut common = 0usize;
+    while common < f.len() && common < t.len() && f[common] == t[common] {
+        common += 1;
+    }
+    let mut out = vec![".."; f.len().saturating_sub(common)];
+    for seg in &t[common..] {
+        out.push(*seg);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+pub fn skill_base(scope_path: &str, name: &str, policy: &str) -> Result<String, ShellError> {
+    let comp = validate_component(scope_path)?;
+    let safe_name = validate_id(name)?;
+    let dir = if policy == "private" {
+        "library"
+    } else {
+        "skills"
+    };
+    Ok(posix_join(&comp, &format!(".agents/{dir}/{safe_name}")))
+}
+
+pub fn specialist_name(scope_path: &str, name: &str) -> Result<String, ShellError> {
+    let safe_name = validate_id(name)?;
+    if scope_path == "." {
+        Ok(safe_name)
+    } else {
+        let digest = sha256_hex(scope_path.as_bytes());
+        Ok(format!("{safe_name}-{}", &digest[..8]))
+    }
+}
+
+pub fn validate_recipe_value(raw: &Value, global: bool) -> Result<(), ShellError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| ShellError::runtime("Invalid locked recipe fields"))?;
+    let has_harnesses = obj.contains_key("harnesses");
+    if global {
+        let mut expected = vec!["version", "architecture", "protocol", "skills", "tools"];
+        if has_harnesses {
+            expected.push("harnesses");
+        }
+        if obj.contains_key("plugins") {
+            expected.push("plugins");
+        }
+        let mut actual: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
+        actual.sort();
+        expected.sort();
+        if actual != expected {
+            return Err(ShellError::runtime("Invalid locked recipe fields"));
+        }
+        let rec: GlobalRecipe = serde_json::from_value(raw.clone())
+            .map_err(|e| ShellError::runtime(format!("Invalid global recipe: {e}")))?;
+        validate_global_recipe(&rec)
+    } else {
+        let mut expected = vec!["version", "architecture", "scopes", "plugins"];
+        if has_harnesses {
+            expected.push("harnesses");
+        }
+        let mut actual: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
+        actual.sort();
+        expected.sort();
+        if actual != expected {
+            return Err(ShellError::runtime("Invalid locked recipe fields"));
+        }
+        let rec: Recipe = serde_json::from_value(raw.clone())
+            .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}")))?;
+        validate_repo_recipe(&rec)
+    }
+}
+
+pub fn validate_global_recipe(r: &GlobalRecipe) -> Result<(), ShellError> {
+    if r.version.is_empty() {
+        return Err(ShellError::runtime("Invalid recipe metadata"));
+    }
+    assert_no_markers(&r.architecture, "recipe architecture")?;
+    assert_no_markers(&r.protocol, "global protocol")?;
+    if let Some(h) = &r.harnesses {
+        normalize_harnesses(h)?;
+    }
+    let mut seen_skills = BTreeSet::new();
+    for s in &r.skills {
+        validate_skill(s)?;
+        if s.policy == "private" {
+            return Err(ShellError::runtime(format!(
+                "Private skills cannot be installed globally: {}",
+                s.name
+            )));
+        }
+        if !seen_skills.insert(s.name.as_str()) {
+            return Err(ShellError::runtime("Duplicate global skill"));
+        }
+    }
+    let mut seen_plugins = BTreeSet::new();
+    for p in &r.plugins {
+        validate_plugin(p)?;
+        let k = format!("{}:{}", p.agent, p.id);
+        if !seen_plugins.insert(k.clone()) {
+            return Err(ShellError::runtime(format!("Duplicate global plugin: {k}")));
+        }
+    }
+    for [bin, formula] in &r.tools {
+        validate_id(bin)?;
+        if !is_valid_formula(formula) {
+            return Err(ShellError::runtime("Invalid formula"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_repo_recipe(r: &Recipe) -> Result<(), ShellError> {
+    if r.version.is_empty() {
+        return Err(ShellError::runtime("Invalid recipe metadata"));
+    }
+    assert_no_markers(&r.architecture, "recipe architecture")?;
+    if let Some(h) = &r.harnesses {
+        normalize_harnesses(h)?;
+    }
+    let mut seen_paths = BTreeSet::new();
+    for scope in &r.scopes {
+        let sp = validate_component(&scope.path)?;
+        if !seen_paths.insert(sp) {
+            return Err(ShellError::runtime("Duplicate recipe scope"));
+        }
+        for p in &scope.profiles {
+            validate_id(p)?;
+        }
+        let mut seen_skills = BTreeSet::new();
+        for s in &scope.skills {
+            validate_skill(s)?;
+            if !seen_skills.insert(s.name.as_str()) {
+                return Err(ShellError::runtime("Duplicate recipe skill"));
+            }
+        }
+        let mut seen_agents = BTreeSet::new();
+        for a in &scope.agents {
+            validate_id(&a.name)?;
+            assert_single_line_safe(&a.description, "specialist description")?;
+            assert_no_control_chars(&a.body, "specialist body")?;
+            for dep in &a.skills {
+                validate_id(dep)?;
+                if !scope.skills.iter().any(|s| s.name == *dep) {
+                    return Err(ShellError::runtime("Missing specialist dependency"));
+                }
+            }
+            if !seen_agents.insert(a.name.as_str()) {
+                return Err(ShellError::runtime("Duplicate specialist"));
+            }
+        }
+    }
+    let mut m = Manifest::empty();
+    m.plugins = r.plugins.clone();
+    validate_manifest(&m, false)?;
+    Ok(())
+}
