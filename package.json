@@ -30,6 +30,7 @@
     "test:vm": "node --experimental-strip-types scripts/test-lima-vm.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run scripts/build-agent-env.ts",
+    "bench": "node --experimental-strip-types scripts/benchmark.ts",
     "dev": "bun run src/agent-env/cli.ts",
     "release:bump": "node --experimental-strip-types scripts/bump-version.ts"
   },
