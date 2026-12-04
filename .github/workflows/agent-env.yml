@@ -1,0 +1,300 @@
+name: AgentEnv CI & Release
+on:
+  push:
+    branches: [main, preview]
+    tags: ['v*']
+  pull_request:
+    branches: [main, preview]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - name: Verify single-implementation source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -E '(^|/)[^/]+\.py$|^(pyproject\.toml|requirements\.lock|apply|reconcile\.sh|scripts/bootstrap\.sh|scripts/test\.sh|\.github/workflows/ci\.yml)$|^(src/agent_hub|configs|manifests|vendor|skills|examples)/'; then
+            echo 'Unexpected legacy implementation or duplicate catalog files.' >&2
+            exit 1
+          fi
+      - name: Verify release tag and version parity
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          bash -n scripts/sign-macos.sh
+          pkg_ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          cat_ver="$(sed -n 's/^version:[[:space:]]*["'\'']\{0,1\}\([^"'\''[:space:]]*\)["'\'']\{0,1\}.*/\1/p' catalog/agent-env.yml | head -n 1)"
+          if [ "$pkg_ver" != "$cat_ver" ]; then
+            echo "Version mismatch: package.json ($pkg_ver) != catalog/agent-env.yml ($cat_ver)" >&2
+            exit 1
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            if ! [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+              echo "Invalid release tag '$REF_NAME'; expected SemVer (e.g. v0.1.0 or v0.2.0-beta.1)." >&2
+              exit 1
+            fi
+            if [ "$REF_NAME" != "v$pkg_ver" ]; then
+              echo "Tag '$REF_NAME' does not match package.json/catalog version 'v$pkg_ver'. Run 'npm run release:bump -- ${REF_NAME#v}' first." >&2
+              exit 1
+            fi
+          fi
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:bun
+      - name: Verify pinned upstream sources (with retry)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npm run test:sources; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep 5
+          done
+          exit 1
+  build:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, target: bun-linux-x64}
+          - {runner: ubuntu-24.04-arm, target: bun-linux-arm64}
+          - {runner: macos-15-intel, target: bun-darwin-x64}
+          - {runner: macos-15, target: bun-darwin-arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: .bun-version
+      - run: bun --version
+      - run: npm ci --ignore-scripts
+      - name: Build standalone binary
+        run: bun run scripts/build-agent-env.ts "${{ matrix.target }}"
+      - name: Sign & notarize macOS binary
+        if: runner.os == 'macOS' && github.event_name != 'pull_request'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          REF_TYPE: ${{ github.ref_type }}
+          REQUIRE_APPLE_SIGNING: ${{ vars.REQUIRE_APPLE_SIGNING }}
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.APPLE_BUILD_CERTIFICATE_BASE64 || secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD || secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD || secrets.KEYCHAIN_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_DEV_ID: ${{ secrets.APPLE_DEV_ID }}
+          APPLE_DEV_PASSWORD: ${{ secrets.APPLE_DEV_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          bin="dist/agent-env-${TARGET#bun-}"
+          if [ -n "${BUILD_CERTIFICATE_BASE64:-}" ]; then
+            bash scripts/sign-macos.sh "$bin"
+          elif [ "$REF_TYPE" = "tag" ] && [ "${REQUIRE_APPLE_SIGNING:-}" = "true" ]; then
+            echo "::error::REQUIRE_APPLE_SIGNING=true but BUILD_CERTIFICATE_BASE64 secret is not configured." >&2
+            exit 1
+          else
+            echo "::warning::Apple signing secrets not configured; $bin will be published unsigned. See docs/releasing.md."
+          fi
+      - name: Standalone binary and installer smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="agent-env-${TARGET#bun-}"
+          bin="$PWD/dist/$name"
+          "$bin" version
+          "$bin" profile list
+          node --experimental-strip-types tests/agent-env/installer-smoke.ts "$bin"
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          cd "$temp"
+          git init -q
+          mkdir "$temp/home"
+          HOME="$temp/home" "$bin" profile install rust-backend --no-hooks
+          HOME="$temp/home" "$bin" apply --check
+          HOME="$temp/home" "$bin" info
+          HOME="$temp/home" "$bin" profile show rust-backend --json >/dev/null
+          HOME="$temp/home" "$bin" catalog create --stdin <<'EOF'
+          {"schema":1,"skills":{"ci-smoke":{"policy":"auto","files":{"SKILL.md":"---\nname: ci-smoke\ndescription: CI smoke\n---\nSmoke\n"}}}}
+          EOF
+          HOME="$temp/home" "$bin" profile create rust-backend --skills ci-smoke
+          HOME="$temp/home" "$bin" update --no-hooks
+          test -f "$temp/.agents/skills/ci-smoke/SKILL.md"
+          HOME="$temp/home" "$bin" apply --check
+          for attempt in 1 2 3; do
+            if HOME="$temp/home" "$bin" machine apply --no-refresh --no-tools; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          test -f "$temp/home/.agents/skills/agent-browser/SKILL.md"
+          HOME="$temp/home" "$bin" machine apply --check
+          HOME="$temp/home" "$bin" global apply --check
+          HOME="$temp/home" "$bin" machine apply --validate
+          # Exercise real Bun.TOML.parse Cargo merge path on the compiled standalone binary.
+          mkdir -p "$temp/cargo-home/.cargo" "$temp/stub-bin"
+          for tool in gortex agent-browser sccache rg jq uv; do
+            printf '#!/bin/sh\nexit 0\n' > "$temp/stub-bin/$tool"
+            chmod +x "$temp/stub-bin/$tool"
+          done
+          printf 'note = """\n[build]\n"""\n[build]\njobs = 4\n' > "$temp/cargo-home/.cargo/config.toml"
+          for attempt in 1 2 3; do
+            if HOME="$temp/cargo-home" CARGO_HOME="$temp/cargo-home/.cargo" PATH="$temp/stub-bin:$PATH" "$bin" machine apply --no-refresh; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          grep -q 'rustc-wrapper = "sccache"' "$temp/cargo-home/.cargo/config.toml"
+          grep -q 'jobs = 4' "$temp/cargo-home/.cargo/config.toml"
+          HOME="$temp/cargo-home" CARGO_HOME="$temp/cargo-home/.cargo" PATH="$temp/stub-bin:$PATH" "$bin" machine apply --check
+          cd -
+          if command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "dist/$name" | awk '{print $1}' > "dist/$name.sha256"
+          else
+            sha256sum "dist/$name" | awk '{print $1}' > "dist/$name.sha256"
+          fi
+        env:
+          TARGET: ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/agent-env-*
+          if-no-files-found: error
+  release:
+    if: github.event_name != 'pull_request' && (github.ref_type == 'tag' || github.ref == 'refs/heads/preview')
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: agent-env-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .bun-version
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify downloaded artifacts and SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 8
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+            bin="dist/agent-env-$target"
+            sha_file="$bin.sha256"
+            test -f "$bin" && test -f "$sha_file"
+            expected="$(awk '{print $1; exit}' "$sha_file")"
+            actual="$(sha256sum "$bin" | awk '{print $1}')"
+            test "${#expected}" -eq 64 && test "$actual" = "$expected"
+          done
+      - name: Generate artifact build provenance attestations
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/agent-env-linux-x64
+            dist/agent-env-linux-arm64
+            dist/agent-env-darwin-x64
+            dist/agent-env-darwin-arm64
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          HAS_APPLE_CERT: ${{ (secrets.APPLE_BUILD_CERTIFICATE_BASE64 || secrets.BUILD_CERTIFICATE_BASE64) != '' }}
+          HAS_APPLE_NOTARY: ${{ (secrets.APPLE_API_KEY_BASE64 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '') || (secrets.APPLE_DEV_ID != '' && secrets.APPLE_DEV_PASSWORD != '' && secrets.APPLE_TEAM_ID != '') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun_version="$(tr -d '[:space:]' < .bun-version)"
+          if [ "$HAS_APPLE_CERT" = "true" ] && [ "$HAS_APPLE_NOTARY" = "true" ]; then
+            signing_note="macOS binaries signed (Developer ID Application + Hardened Runtime) and Apple-notarized."
+          elif [ "$HAS_APPLE_CERT" = "true" ]; then
+            signing_note="macOS binaries signed (Developer ID Application + Hardened Runtime); notarization secrets not configured."
+          else
+            signing_note="macOS binaries unsigned (configure Apple Developer secrets per docs/releasing.md to enable signing & notarization)."
+          fi
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            if [[ "$tag" == *-* ]]; then
+              is_prerelease=true
+              title="AgentEnv $tag (prerelease)"
+            else
+              is_prerelease=false
+              title="AgentEnv $tag"
+            fi
+          else
+            tag="agent-env-$GITHUB_SHA"
+            is_prerelease=true
+            title="AgentEnv preview ${GITHUB_SHA:0:8}"
+          fi
+
+          footer_notes="Built with Bun $bun_version from commit \`${GITHUB_SHA:0:12}\`. $signing_note Verify provenance with \`gh attestation verify <binary> --repo $GITHUB_REPOSITORY\`."
+
+          # Delete any interrupted/incomplete draft releases for this tag by ID.
+          draft_ids="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$tag" 'add | map(select(.draft == true and .tag_name == $tag)) | .[].id')"
+          for draft_id in $draft_ids; do
+            echo "Deleting incomplete draft release #$draft_id for $tag before re-uploading all 8 assets."
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$draft_id"
+          done
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            if [ "$is_draft" = "false" ]; then
+              echo "Published release $tag already exists; not overwriting immutable release assets."
+              exit 0
+            fi
+          fi
+
+          if [ "$is_prerelease" = "false" ]; then
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --generate-notes --title "$title" --notes "$footer_notes"
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          else
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease --generate-notes --title "$title" --notes "$footer_notes"
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+            if [ "$REF_TYPE" != "tag" ]; then
+              # Prune old commit-addressed preview prereleases beyond the latest 20.
+              old_pre="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r 'add | map(select(.draft == false and .prerelease == true and (.tag_name | test("^agent-env-([0-9a-f]{40}|[0-9a-f]{64})$")))) | .[20:] | .[].tag_name')"
+              for old_tag in $old_pre; do
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+              done
+            fi
+          fi

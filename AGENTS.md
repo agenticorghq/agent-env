@@ -38,9 +38,9 @@ Preserve unrelated work and configuration. Separate observed, installed, and exp
 resources. Back up before approved migrations; never silently adopt or delete unmanaged resources.
 Document assumptions, compatibility boundaries, risks, and remaining work honestly.
 
-## AgentHub development
+## AgentEnv development
 
-The only implementation lives in `src/agenthub/` (Bun/TypeScript). `catalog/agenthub.yml` is the canonical installed content and profile catalog; do not introduce a parallel installer or catalog. Use `npm run typecheck`, `npm test` (Node), and `npm run test:bun` (Bun) for isolated TypeScript regression tests, `npm run test:sources` for pinned upstream source checks (network required), `bun run scripts/build-agenthub.ts` for standalone builds, and `npm run test:vm` for disposable Ubuntu Lima VM E2E checks. Never test native installation against the developer's actual home; use temporary fixtures unless explicitly authorized.
+The only implementation lives in `src/agent-env/` (Bun/TypeScript). `catalog/agent-env.yml` is the canonical installed content and profile catalog; do not introduce a parallel installer or catalog. Use `npm run typecheck`, `npm test` (Node), and `npm run test:bun` (Bun) for isolated TypeScript regression tests, `npm run test:sources` for pinned upstream source checks (network required), `bun run scripts/build-agent-env.ts` for standalone builds, and `npm run test:vm` for disposable Ubuntu Lima VM E2E checks. Never test native installation against the developer's actual home; use temporary fixtures unless explicitly authorized.
 
 ## Review workflow
 

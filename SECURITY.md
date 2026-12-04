@@ -2,13 +2,13 @@
 
 ## Supported Versions
 
-Security fixes are released on `main` and published as commit-addressed standalone binaries (`agent-hub-<sha>`) on [GitHub Releases](https://github.com/agenticorghq/agent-hub/releases).
+Security fixes are released from `main` and published as SemVer standalone binaries (`vX.Y.Z`) with SHA-256 checksums and build provenance attestations on [GitHub Releases](https://github.com/agenticorghq/agent-env/releases).
 
 | Version / Channel | Supported |
 | --- | --- |
 | Latest stable release (`main`) | Yes |
 | Latest preview prerelease (`preview`) | Best-effort |
-| Older releases | No — upgrade via `agent-hub machine apply` |
+| Older releases | No — upgrade via `agent-env machine apply` |
 
 ## Reporting a Vulnerability
 
@@ -16,7 +16,7 @@ Please **do not** report security vulnerabilities in public GitHub issues.
 
 Report vulnerabilities privately through GitHub Security Advisories:
 
-- https://github.com/agenticorghq/agent-hub/security/advisories/new
+- https://github.com/agenticorghq/agent-env/security/advisories/new
 
 Include:
 
@@ -28,4 +28,4 @@ We aim to acknowledge reports within 3 business days and coordinate a fix and re
 
 ## Threat Model & Safety Boundaries
 
-AgentHub reconciles files and invokes native agent CLIs on the developer's machine. See [docs/hardening.md](docs/hardening.md) for documented safety invariants, checksum/rollback guarantees, and explicit trust boundaries (for example, external skill/plugin repos and lock digests).
+AgentEnv reconciles files and invokes native agent CLIs on the developer's machine. See [docs/hardening.md](docs/hardening.md) for documented safety invariants, checksum/rollback guarantees, and explicit trust boundaries (for example, external skill/plugin repos and lock digests).
