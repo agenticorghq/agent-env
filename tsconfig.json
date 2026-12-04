@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/agenthub/**/*.ts", "tests/agenthub/**/*.ts", "scripts/**/*.ts"]
+  "include": ["src/agent-env/**/*.ts", "tests/agent-env/**/*.ts", "scripts/**/*.ts"]
 }

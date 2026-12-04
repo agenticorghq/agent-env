@@ -1,44 +1,44 @@
-# AgentHub Reference
+# AgentEnv Reference
 
 Detailed command reference, runtime catalog overlay format, filesystem layout, release channels, and development workflow. For the quickstart, see [README.md](../README.md).
 
 ## Prerequisites & release channels
 
-- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`) installed separately. Homebrew is optional (used by `agent-hub machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `rg`, `jq`, `uv`).
-- **Channels:** Both `install.sh` and `agent-hub machine apply` (alias: `global`) default to **stable** releases from `main` and never silently fall back to prereleases. Opt into preview builds with `AGENTHUB_CHANNEL=preview` or `agent-hub machine apply --preview`.
+- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`) installed separately. Homebrew is optional (used by `agent-env machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `rg`, `jq`, `uv`).
+- **Channels:** Both `install.sh` and `agent-env machine apply` (alias: `global`) default to **stable** SemVer releases (`vX.Y.Z`) and never silently fall back to prereleases. Opt into preview/prerelease builds (`vX.Y.Z-beta.1` or `preview` branch builds) with `AGENT_ENV_CHANNEL=preview` or `agent-env machine apply --preview`.
 - **Rate limits / private forks:** Set `GITHUB_TOKEN` or `GH_TOKEN` if you need authenticated GitHub API requests.
-- **macOS note:** Release binaries are currently unsigned until Apple signing secrets are added to the repository.
+- **macOS signing & provenance:** Release binaries support Apple Developer ID Application signing + notarization and GitHub Build Provenance Attestations; see [docs/releasing.md](releasing.md) for setup and verification.
 - **Machine apply options:**
   - `--no-refresh` — skip checking GitHub for a newer binary
   - `--no-tools` — skip Homebrew tool install and Cargo config setup (recommended on Linux without Homebrew; `machine apply --check` honors `--no-tools` automatically)
   - `--upgrade-tools` — upgrade owned Homebrew tools and re-run native setup
-  - `agent-hub machine rollback` — restore the previous verified executable (`~/.local/bin/agent-hub.previous`)
+  - `agent-env machine rollback` — restore the previous verified executable (`~/.local/bin/agent-env.previous`)
 
 ---
 
 ## Command reference
 
-Run `agent-hub --help` or `agent-hub <command> --help` for full options.
+Run `agent-env --help` or `agent-env <command> --help` for full options.
 
 | Command | Effect |
 | --- | --- |
-| `agent-hub apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, or `all`; `--check` exits `0/1/2`) |
-| `agent-hub update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agenthub/catalog.json`) |
-| `agent-hub info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
-| `agent-hub profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
-| `agent-hub profile create [name] [--prompt \| --stdin \| flags] [--replace]` | Create/enrich a local profile (or print agent-ready interview prompt) |
-| `agent-hub profile install <name> [--path <dir>] [--harnesses <list>] [--no-hooks]` / `profile remove <name> [--path <dir>] [--no-hooks]` | Persist and immediately reconcile or remove a profile |
-| `agent-hub persona list [--json] \| show <name> [--json] \| create [name] [--prompt \| --stdin \| flags] [--replace]` | List, inspect, or create/enrich local personas (`alias: specialist`) |
-| `agent-hub catalog create [--prompt \| --stdin] \| show [--json] \| remove <kind> <name> [--force]` | Manage multi-item local catalog overlays in `~/.agenthub/catalog.json` (`kind`: `profile`, `persona`/`specialist`, `skill`, `plugin`, `machine-skill`/`global-skill`, `machine-plugin`/`global-plugin`, `machine-tool`/`global-tool`) |
-| `agent-hub skill list [--json] \| show <name> [--json] \| install\|remove ...` | List/inspect catalog skills or manage external Git skills |
-| `agent-hub plugin install\|remove ...` | Manage repo-scoped Claude plugins or Antigravity packages (shared or `--local`) |
-| `agent-hub recover` | Recover an interrupted repository file transaction |
-| `agent-hub machine apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-refresh] [--preview] [--no-tools \| --upgrade-tools]` | Update and reconcile your machine environment (alias: `global`; `--dry-run` previews changes) |
-| `agent-hub machine info [--live] [--json]` | Inspect machine tools, skill receipts, declared plugins, and optional native inventory |
-| `agent-hub machine skill list \| install \| remove ...` | Manage machine-level external Git skills in `~/.agenthub/catalog.json` |
-| `agent-hub machine plugin list \| install \| remove ...` | Manage machine-level (user-scoped) Claude or Antigravity plugins |
-| `agent-hub machine recover \| rollback` | Recover an interrupted machine transaction or restore the previous verified executable |
-| `agent-hub version` | Print AgentHub version and release SHA |
+| `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, or `all`; `--check` exits `0/1/2`) |
+| `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agent-env/catalog.json`) |
+| `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
+| `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
+| `agent-env profile create [name] [--prompt \| --stdin \| flags] [--replace]` | Create/enrich a local profile (or print agent-ready interview prompt) |
+| `agent-env profile install <name> [--path <dir>] [--harnesses <list>] [--no-hooks]` / `profile remove <name> [--path <dir>] [--no-hooks]` | Persist and immediately reconcile or remove a profile |
+| `agent-env persona list [--json] \| show <name> [--json] \| create [name] [--prompt \| --stdin \| flags] [--replace]` | List, inspect, or create/enrich local personas (`alias: specialist`) |
+| `agent-env catalog create [--prompt \| --stdin] \| show [--json] \| remove <kind> <name> [--force]` | Manage multi-item local catalog overlays in `~/.agent-env/catalog.json` (`kind`: `profile`, `persona`/`specialist`, `skill`, `plugin`, `machine-skill`/`global-skill`, `machine-plugin`/`global-plugin`, `machine-tool`/`global-tool`) |
+| `agent-env skill list [--json] \| show <name> [--json] \| install\|remove ...` | List/inspect catalog skills or manage external Git skills |
+| `agent-env plugin install\|remove ...` | Manage repo-scoped Claude plugins or Antigravity packages (shared or `--local`) |
+| `agent-env recover` | Recover an interrupted repository file transaction |
+| `agent-env machine apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-refresh] [--preview] [--no-tools \| --upgrade-tools]` | Update and reconcile your machine environment (alias: `global`; `--dry-run` previews changes) |
+| `agent-env machine info [--live] [--json]` | Inspect machine tools, skill receipts, declared plugins, and optional native inventory |
+| `agent-env machine skill list \| install \| remove ...` | Manage machine-level external Git skills in `~/.agent-env/catalog.json` |
+| `agent-env machine plugin list \| install \| remove ...` | Manage machine-level (user-scoped) Claude or Antigravity plugins |
+| `agent-env machine recover \| rollback` | Recover an interrupted machine transaction or restore the previous verified executable |
+| `agent-env version` | Print AgentEnv version and release SHA |
 
 ---
 
@@ -48,24 +48,24 @@ Run `agent-hub --help` or `agent-hub <command> --help` for full options.
 
 ```sh
 # Public GitHub skill (isolated fetch: GIT_CONFIG_GLOBAL=/dev/null, GIT_TERMINAL_PROMPT=0)
-agent-hub skill install owner/repo --skill example --source-path skills/example [--revision <40-sha>] [--manual] [--path <dir>] [--local]
-agent-hub skill remove example [--path <dir>] [--local]
+agent-env skill install owner/repo --skill example --source-path skills/example [--revision <40-sha>] [--manual] [--path <dir>] [--local]
+agent-env skill remove example [--path <dir>] [--local]
 
 # Claude Code plugin (project or --local scope; pinned same-repo marketplace plugins only)
-agent-hub plugin install supabase@supabase-agent-skills --source supabase/agent-skills [--local]
+agent-env plugin install supabase@supabase-agent-skills --source supabase/agent-skills [--local]
 
 # Antigravity workspace package (validated via `agy plugin validate` before activation)
-agent-hub plugin install example --agent antigravity --source owner/repo --source-path plugins/example [--local]
-agent-hub plugin remove <id> [--agent claude|antigravity] [--local]
+agent-env plugin install example --agent antigravity --source owner/repo --source-path plugins/example [--local]
+agent-env plugin remove <id> [--agent claude|antigravity] [--local]
 ```
 
-Codex project-scoped plugins are rejected rather than silently installed globally; use `agent-hub skill install` for portable skills. When `gortex` is on `PATH`, mutating repository commands also request `gortex track <repo>` (pass `--no-hooks` to skip; Gortex failures warn without undoing applied files).
+Codex project-scoped plugins are rejected rather than silently installed globally; use `agent-env skill install` for portable skills. When `gortex` is on `PATH`, mutating repository commands also request `gortex track <repo>` (pass `--no-hooks` to skip; Gortex failures warn without undoing applied files).
 
-### Runtime `~/.agenthub/catalog.json` overlay
+### Runtime `~/.agent-env/catalog.json` overlay
 
 ```sh
-# Pipe a multi-item bundle atomically into ~/.agenthub/catalog.json:
-agent-hub catalog create --stdin <<'EOF'
+# Pipe a multi-item bundle atomically into ~/.agent-env/catalog.json:
+agent-env catalog create --stdin <<'EOF'
 {
   "schema": 1,
   "skills": {
@@ -99,19 +99,19 @@ agent-hub catalog create --stdin <<'EOF'
 EOF
 
 # Direct one-liner for a profile using existing skills/personas:
-agent-hub profile create my-api --description "API stack" --extends rust-backend --skills billing-rules --agents billing-reviewer
+agent-env profile create my-api --description "API stack" --extends rust-backend --skills billing-rules --agents billing-reviewer
 
 # Inspect or remove local overlay entries:
-agent-hub persona list                    # Alias: `agent-hub specialist list`
-agent-hub catalog show [--json]
-agent-hub catalog remove <profile|persona|specialist|skill|plugin|machine-skill|machine-plugin|machine-tool> <name> [--force]
+agent-env persona list                    # Alias: `agent-env specialist list`
+agent-env catalog show [--json]
+agent-env catalog remove <profile|persona|specialist|skill|plugin|machine-skill|machine-plugin|machine-tool> <name> [--force]
 ```
 
 - `persona` and `specialist` are CLI aliases (the JSON overlay bucket is `"specialists"`).
 - Optional `"plugins": { "<key>": { "agent": "claude"|"antigravity", "id": "...", "repo": "...", "revision": "<40-sha>" } }` can be attached to any profile (`profiles.<name>.plugins`) or machine-wide (`global.plugins`).
 - Optional `"global": { "skills": [...], "plugins": [...], "tools": [["bin", "formula"]] }` extends machine-wide setup (`global.skills` cannot use `policy: "private"`).
-- `agent-hub profile list` marks new profiles `(custom)` and enriched built-ins `(extended)`.
-- To bake defaults into the distributed binary itself, edit [`catalog/agenthub.yml`](../catalog/agenthub.yml) (and built-in skill files under `catalog/skills/<name>/SKILL.md`), push to `main` (stable) or `preview` (prerelease), and run `agent-hub machine apply` (with `--preview` for preview builds).
+- `agent-env profile list` marks new profiles `(custom)` and enriched built-ins `(extended)`.
+- To bake defaults into the distributed binary itself, edit [`catalog/agent-env.yml`](../catalog/agent-env.yml) (and built-in skill files under `catalog/skills/<name>/SKILL.md`), bump & tag a SemVer release (`npm run release:bump -- patch` and push `vX.Y.Z`; see [docs/releasing.md](releasing.md)), and run `agent-env machine apply`.
 
 ---
 
@@ -122,9 +122,9 @@ repo/
   AGENTS.md                  # Marked routing block (preserves your existing text)
   CLAUDE.md                  # @AGENTS.md adapter
   .agents/
-    hub.json                 # Commit: shared declarations
-    hub.lock.json            # Commit: resolved recipe + integrity digest
-    hub.local.json           # Ignored: personal declarations (--local)
+    env.json                 # Commit: shared declarations
+    env.lock.json            # Commit: resolved recipe + integrity digest
+    env.local.json           # Ignored: personal declarations (--local)
     .local/                  # Ignored: personal skill/plugin payloads
     .state/                  # Ignored: locks, native receipts, recovery journals
     skills/ library/ agents/ plugins/
@@ -132,15 +132,15 @@ repo/
   .codex/agents/
 ```
 
-- **Shared files** are committed; **local files** (`--local`) live under `.agents/.local/` with git-ignored `agenthub-local-*` aliases in `.git/info/exclude`.
+- **Shared files** are committed; **local files** (`--local`) live under `.agents/.local/` with git-ignored `agent-env-local-*` aliases in `.git/info/exclude`.
 - **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten. Missing declarations with existing locks fail safely instead of pruning.
-- **Global files** live under `~/.agenthub/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-hub` (plus `~/.local/bin/agent-hub.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md`.
+- **Global files** live under `~/.agent-env/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-env` (plus `~/.local/bin/agent-env.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md`.
 
 ---
 
 ## Development & verification
 
-One Bun/TypeScript codebase (`src/agenthub/`) and one embedded catalog (`catalog/agenthub.yml`), compiled into a single standalone binary (~83 MB, no Bun/Node/Python required at runtime).
+One Bun/TypeScript codebase (`src/agent-env/`) and one embedded catalog (`catalog/agent-env.yml`), compiled into a single standalone binary (~83 MB, no Bun/Node/Python required at runtime).
 
 ```sh
 npm ci --ignore-scripts
@@ -149,8 +149,8 @@ npm test                           # Isolated regression tests on Node
 npm run test:bun                   # Same full test suite on pinned Bun 1.4.4 (real Bun.TOML.parse)
 npm run test:sources               # Verifies all pinned GitHub sources (network required)
 npm run test:vm                    # End-to-end Linux test in a disposable Ubuntu Lima VM (requires `limactl` + Bun 1.4.4; auto-cleaned)
-bun run src/agenthub/cli.ts --help
-bun run scripts/build-agenthub.ts  # Builds standalone binary into dist/ (requires Bun 1.4.4)
+bun run src/agent-env/cli.ts --help
+bun run scripts/build-agent-env.ts  # Builds standalone binary into dist/ (requires Bun 1.4.4)
 ```
 
-Commander (`15.1.0`) is pinned for CLI routing/usage and bundled into the standalone executable; `yaml`, TypeScript, and `@types/node` are development/build-time dependencies only (`catalog/agenthub.yml` is compiled directly into the standalone binary).
+Commander (`15.1.0`) is pinned for CLI routing/usage and bundled into the standalone executable; `yaml`, TypeScript, and `@types/node` are development/build-time dependencies only (`catalog/agent-env.yml` is compiled directly into the standalone binary).

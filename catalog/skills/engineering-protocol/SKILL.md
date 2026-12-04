@@ -1,6 +1,6 @@
 ---
 name: engineering-protocol
-description: Load for engineering workflow rules: scope and trust boundaries, Gortex navigation, verification commands, Cargo/sccache hygiene, delivery discipline, and local AgentHub catalog updates.
+description: Load for engineering workflow rules: scope and trust boundaries, Gortex navigation, verification commands, Cargo/sccache hygiene, delivery discipline, and local AgentEnv catalog updates.
 ---
 
 # Global Engineering Protocol
@@ -43,6 +43,6 @@ Preserve unrelated work and configuration. Separate observed, installed, and exp
 resources. Back up before approved migrations; never silently adopt or delete unmanaged resources.
 Document assumptions, compatibility boundaries, risks, and remaining work honestly.
 
-## Local AgentHub Catalog
+## Local AgentEnv Catalog
 
-When asked to create or enrich an AgentHub profile, persona (specialist), or custom skill, run `agent-hub catalog create` (or `agent-hub profile create` / `agent-hub persona create`) to read the live catalog, interview questions, and JSON schema, then apply the confirmed JSON via `--stdin` instead of hand-editing `~/.agenthub/catalog.json`.
+When asked to create or enrich an AgentEnv profile, persona (specialist), or custom skill, run `agent-env catalog create` (or `agent-env profile create` / `agent-env persona create`) to read the live catalog, interview questions, and JSON schema, then apply the confirmed JSON via `--stdin` instead of hand-editing `~/.agent-env/catalog.json`.

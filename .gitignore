@@ -1,6 +1,6 @@
 # Local state, credentials and native overrides
 .state/
-hub.local.json
+env.local.json
 .claude/settings.local.json
 .env
 .env.*
@@ -8,7 +8,7 @@ hub.local.json
 .DS_Store
 *.log
 
-# AgentHub build and test outputs
+# AgentEnv build and test outputs
 /dist/
 /node_modules/
 node_modules.bun
