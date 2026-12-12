@@ -4,7 +4,7 @@ Detailed command reference, runtime catalog overlay format, filesystem layout, r
 
 ## Prerequisites & release channels
 
-- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`) installed separately. Homebrew is optional (used by `agent-env machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `rg`, `jq`, `uv`).
+- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`) installed separately. Homebrew is optional (used by `agent-env machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `mold` on Linux, `rg`, `jq`, `uv`).
 - **Channels:** Both `install.sh` and `agent-env machine apply` (alias: `global`) default to **stable** SemVer releases (`vX.Y.Z`) and never silently fall back to prereleases. Opt into preview/prerelease builds (`vX.Y.Z-beta.1` or `preview` branch builds) with `AGENT_ENV_CHANNEL=preview` or `agent-env machine apply --preview`.
 - **Rate limits / private forks:** Set `GITHUB_TOKEN` or `GH_TOKEN` if you need authenticated GitHub API requests.
 - **macOS signing & provenance:** Release binaries support Apple Developer ID Application signing + notarization and GitHub Build Provenance Attestations; see [docs/releasing.md](releasing.md) for setup and verification.

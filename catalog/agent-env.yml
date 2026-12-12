@@ -513,6 +513,7 @@ global:
     gortex: zzet/tap/gortex
     agent-browser: agent-browser
     sccache: sccache
+    mold: mold
     rg: ripgrep
     jq: jq
     uv: uv

@@ -13,7 +13,8 @@ use agent_env::engine::catalog::{
     set_global_harnesses, upsert_profile, upsert_specialist,
 };
 use agent_env::engine::global::{
-    cargo_operation, detect_installed_harnesses, global_apply, global_check,
+    cargo_operation, cargo_operation_with_options, detect_installed_harnesses, global_apply,
+    global_check, is_tool_applicable_for_os,
 };
 use agent_env::engine::model::{
     Catalog, GitSource, Manifest, NativePlugin, Skill, built_in_catalog, stable_key,
@@ -421,6 +422,65 @@ jobs = 4
     fs::write(cargo_dir.join("config.toml"), "[build]\nrustc-wrapper = \"mold\"\n").unwrap();
     let err = cargo_operation(home).expect_err("conflicting wrapper must fail");
     assert!(err.to_string().contains("Another Cargo rustc-wrapper"));
+
+    // Linux mold linker merge: adds both sccache and [target.'cfg(target_os = "linux")'] mold flags
+    assert!(is_tool_applicable_for_os("mold", "linux"));
+    assert!(!is_tool_applicable_for_os("mold", "macos"));
+    assert!(is_tool_applicable_for_os("sccache", "macos"));
+    assert!(
+        built_in_catalog()
+            .global
+            .tools
+            .iter()
+            .any(|[bin, formula]| bin == "mold" && formula == "mold")
+    );
+
+    fs::write(cargo_dir.join("config.toml"), initial).unwrap();
+    let op = cargo_operation_with_options(home, true)
+        .unwrap()
+        .expect("should plan sccache + mold addition on linux");
+    let after = String::from_utf8(agent_env::shell::fs_tx::snap_bytes(&op.after).unwrap()).unwrap();
+    assert!(after.contains("# Top comment"));
+    assert!(after.contains("# Keep this comment!"));
+    assert!(after.contains("rustc-wrapper = \"sccache\""));
+    assert!(after.contains("[target.'cfg(target_os = \"linux\")']"));
+    assert!(after.contains("link-arg=-fuse-ld=mold"));
+
+    // Idempotent once both are present
+    fs::write(cargo_dir.join("config.toml"), &after).unwrap();
+    assert!(cargo_operation_with_options(home, true).unwrap().is_none());
+
+    // Appends to existing Linux rustflags without clobbering
+    fs::write(
+        cargo_dir.join("config.toml"),
+        "[build]\nrustc-wrapper = \"sccache\"\n\n[target.'cfg(target_os = \"linux\")']\n# Keep linux flag\nrustflags = [\"-C\", \"target-cpu=native\"]\n",
+    )
+    .unwrap();
+    let op = cargo_operation_with_options(home, true)
+        .unwrap()
+        .expect("should append mold flag to existing rustflags");
+    let after = String::from_utf8(agent_env::shell::fs_tx::snap_bytes(&op.after).unwrap()).unwrap();
+    assert!(after.contains("# Keep linux flag"));
+    assert!(after.contains("target-cpu=native"));
+    assert!(after.contains("link-arg=-fuse-ld=mold"));
+
+    // Existing explicit Linux target triple with mold is treated as already configured
+    fs::write(
+        cargo_dir.join("config.toml"),
+        "[build]\nrustc-wrapper = \"sccache\"\n\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C\", \"link-arg=-fuse-ld=mold\"]\n",
+    )
+    .unwrap();
+    assert!(cargo_operation_with_options(home, true).unwrap().is_none());
+
+    // Conflicting Linux linker -> must fail closed and refuse to overwrite
+    fs::write(
+        cargo_dir.join("config.toml"),
+        "[build]\nrustc-wrapper = \"sccache\"\n\n[target.'cfg(target_os = \"linux\")']\nrustflags = [\"-C\", \"link-arg=-fuse-ld=lld\"]\n",
+    )
+    .unwrap();
+    let err = cargo_operation_with_options(home, true)
+        .expect_err("conflicting linux linker must fail");
+    assert!(err.to_string().contains("Another Cargo Linux linker"));
 
     unsafe {
         std::env::remove_var("CARGO_HOME");
