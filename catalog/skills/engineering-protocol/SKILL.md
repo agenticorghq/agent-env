@@ -34,7 +34,7 @@ Run intermediate checks when useful and relevant verification before reporting c
 Report exact commands, outcomes, and checks not run. Do not equate static checks with runtime tests.
 
 Keep Cargo target directories local to each worktree; do not globally share CARGO_TARGET_DIR.
-Use sccache when configured, but measure actual cache hits and misses rather than promising them.
+Use sccache (and mold on Linux) when configured, but measure actual cache hits and misses rather than promising them.
 Do not change incremental compilation settings globally without benchmark evidence and approval.
 
 ## Delivery

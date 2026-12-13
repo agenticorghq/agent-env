@@ -167,9 +167,100 @@ fn declared_native_setups(want: &GlobalRecipe) -> Vec<&'static str> {
     out
 }
 
-/// Lossless Cargo `[build].rustc-wrapper = "sccache"` configuration merge using `toml_edit`.
+const LINUX_MOLD_TARGET_KEY: &str = "cfg(target_os = \"linux\")";
+const MOLD_LINK_ARG: &str = "link-arg=-fuse-ld=mold";
+
+/// Returns whether a global tool is applicable on the given OS (`std::env::consts::OS`).
+/// `mold` is a Linux ELF linker (macOS uses Apple's native `ld_prime`).
+pub fn is_tool_applicable_for_os(binary: &str, os: &str) -> bool {
+    match binary {
+        "mold" => os == "linux",
+        _ => true,
+    }
+}
+
+fn is_tool_applicable(binary: &str) -> bool {
+    is_tool_applicable_for_os(binary, env::consts::OS)
+}
+
+fn has_linux_mold_flag(flags: &toml_edit::Array) -> Option<Result<(), ShellError>> {
+    let mut saw_mold = false;
+    let mut saw_other_linker = false;
+    for item in flags.iter() {
+        let Some(s) = item.as_str() else {
+            continue;
+        };
+        if s.contains("-fuse-ld=mold") {
+            saw_mold = true;
+        } else if s.contains("-fuse-ld=") {
+            saw_other_linker = true;
+        }
+    }
+    if saw_mold {
+        Some(Ok(()))
+    } else if saw_other_linker {
+        Some(Err(ShellError::runtime(
+            "Another Cargo Linux linker is configured; not overwritten",
+        )))
+    } else {
+        None
+    }
+}
+
+fn inspect_existing_linux_linker(doc: &DocumentMut) -> Option<Result<(), ShellError>> {
+    let target_tbl = doc.get("target")?.as_table_like()?;
+    // Check cfg(target_os = "linux") first, then any explicit Linux target triple.
+    if let Some(linux_cfg) = target_tbl.get(LINUX_MOLD_TARGET_KEY).and_then(|v| v.as_table_like())
+    {
+        if let Some(flags) = linux_cfg.get("rustflags").and_then(|v| v.as_array())
+            && let Some(res) = has_linux_mold_flag(flags)
+        {
+            return Some(res);
+        }
+        if let Some(flags_str) = linux_cfg.get("rustflags").and_then(|v| v.as_str()) {
+            if flags_str.contains("-fuse-ld=mold") {
+                return Some(Ok(()));
+            }
+            if flags_str.contains("-fuse-ld=") {
+                return Some(Err(ShellError::runtime(
+                    "Another Cargo Linux linker is configured; not overwritten",
+                )));
+            }
+        }
+    }
+    for (key, val) in target_tbl.iter() {
+        if key == LINUX_MOLD_TARGET_KEY || !key.contains("linux") {
+            continue;
+        }
+        let Some(tbl) = val.as_table_like() else {
+            continue;
+        };
+        if let Some(flags) = tbl.get("rustflags").and_then(|v| v.as_array())
+            && matches!(has_linux_mold_flag(flags), Some(Ok(())))
+        {
+            return Some(Ok(()));
+        }
+        if let Some(flags_str) = tbl.get("rustflags").and_then(|v| v.as_str())
+            && flags_str.contains("-fuse-ld=mold")
+        {
+            return Some(Ok(()));
+        }
+    }
+    None
+}
+
+/// Lossless Cargo `[build].rustc-wrapper = "sccache"` (and on Linux,
+/// `[target.'cfg(target_os = "linux")'].rustflags = ["-C", "link-arg=-fuse-ld=mold"]`)
+/// configuration merge using `toml_edit`.
 /// Preserves all existing comments, formatting, and multiline strings without corrupting the file.
 pub fn cargo_operation(root: &Path) -> Result<Option<Op>, ShellError> {
+    cargo_operation_with_options(root, is_tool_applicable("mold"))
+}
+
+pub fn cargo_operation_with_options(
+    root: &Path,
+    configure_mold: bool,
+) -> Result<Option<Op>, ShellError> {
     let real_root = resolve_realish(root);
     let cargo_dir = match env::var("CARGO_HOME").ok().filter(|s| !s.is_empty()) {
         Some(c) => resolve_realish(Path::new(&c)),
@@ -194,9 +285,10 @@ pub fn cargo_operation(root: &Path) -> Result<Option<Op>, ShellError> {
     let rel = format!("{rel_dir}/config.toml");
     let before = snapshot(root, &rel)?;
     if let Some(ref b) = before
-        && !matches!(b, SnapshotEntry::File { .. }) {
-            return Err(ShellError::runtime("Cargo config must be regular"));
-        }
+        && !matches!(b, SnapshotEntry::File { .. })
+    {
+        return Err(ShellError::runtime("Cargo config must be regular"));
+    }
     let raw = if before.is_some() {
         snap_text(&before)?
     } else {
@@ -207,33 +299,102 @@ pub fn cargo_operation(root: &Path) -> Result<Option<Op>, ShellError> {
         .parse()
         .map_err(|e| ShellError::runtime(format!("Invalid Cargo TOML config: {e}")))?;
 
+    let mut need_sccache = true;
     if let Some(build_item) = doc.get("build")
         && let Some(tbl) = build_item.as_table_like()
-            && let Some(wrapper) = tbl.get("rustc-wrapper") {
-                if wrapper.as_str() == Some("sccache") {
-                    return Ok(None);
-                }
-                return Err(ShellError::runtime(
-                    "Another Cargo rustc-wrapper is configured; not overwritten",
-                ));
-            }
-
-    let next = if let Some(build_item) = doc.get_mut("build") {
-        if let Some(tbl) = build_item.as_table_mut() {
-            tbl.insert("rustc-wrapper", toml_edit::value("sccache"));
-            doc.to_string()
+        && let Some(wrapper) = tbl.get("rustc-wrapper")
+    {
+        if wrapper.as_str() == Some("sccache") {
+            need_sccache = false;
         } else {
             return Err(ShellError::runtime(
-                "Nonstandard build table needs manual merge",
+                "Another Cargo rustc-wrapper is configured; not overwritten",
             ));
         }
+    }
+
+    let need_mold = if configure_mold {
+        match inspect_existing_linux_linker(&doc) {
+            Some(Ok(())) => false,
+            Some(Err(e)) => return Err(e),
+            None => true,
+        }
     } else {
-        let sep = if raw.is_empty() || raw.ends_with('\n') {
-            ""
+        false
+    };
+
+    if !need_sccache && !need_mold {
+        return Ok(None);
+    }
+
+    let mut append_sections = String::new();
+    let mut mutated_doc = false;
+
+    if need_sccache {
+        if let Some(build_item) = doc.get_mut("build") {
+            if let Some(tbl) = build_item.as_table_mut() {
+                tbl.insert("rustc-wrapper", toml_edit::value("sccache"));
+                mutated_doc = true;
+            } else {
+                return Err(ShellError::runtime(
+                    "Nonstandard build table needs manual merge",
+                ));
+            }
         } else {
-            "\n"
-        };
-        format!("{raw}{sep}\n[build]\nrustc-wrapper = \"sccache\"\n")
+            append_sections.push_str("\n[build]\nrustc-wrapper = \"sccache\"\n");
+        }
+    }
+
+    if need_mold {
+        let mut updated_in_place = false;
+        if let Some(target_item) = doc.get_mut("target") {
+            if let Some(target_tbl) = target_item.as_table_mut() {
+                if let Some(linux_item) = target_tbl.get_mut(LINUX_MOLD_TARGET_KEY) {
+                    let Some(linux_tbl) = linux_item.as_table_mut() else {
+                        return Err(ShellError::runtime(
+                            "Nonstandard Linux target table needs manual merge",
+                        ));
+                    };
+                    if let Some(rf_item) = linux_tbl.get_mut("rustflags") {
+                        if let Some(arr) = rf_item.as_array_mut() {
+                            arr.push("-C");
+                            arr.push(MOLD_LINK_ARG);
+                        } else {
+                            return Err(ShellError::runtime(
+                                "Nonstandard Linux rustflags needs manual merge",
+                            ));
+                        }
+                    } else {
+                        let mut arr = toml_edit::Array::new();
+                        arr.push("-C");
+                        arr.push(MOLD_LINK_ARG);
+                        linux_tbl.insert("rustflags", toml_edit::value(arr));
+                    }
+                    mutated_doc = true;
+                    updated_in_place = true;
+                }
+            } else {
+                return Err(ShellError::runtime(
+                    "Nonstandard target table needs manual merge",
+                ));
+            }
+        }
+        if !updated_in_place {
+            append_sections.push_str(&format!(
+                "\n[target.'{LINUX_MOLD_TARGET_KEY}']\nrustflags = [\"-C\", \"{MOLD_LINK_ARG}\"]\n"
+            ));
+        }
+    }
+
+    let base = if mutated_doc { doc.to_string() } else { raw };
+    let next = if append_sections.is_empty() {
+        base
+    } else if base.is_empty() {
+        append_sections.trim_start_matches('\n').to_string()
+    } else if base.ends_with('\n') {
+        format!("{base}{append_sections}")
+    } else {
+        format!("{base}\n{append_sections}")
     };
 
     let validated: DocumentMut = next
@@ -245,7 +406,9 @@ pub fn cargo_operation(root: &Path) -> Result<Option<Op>, ShellError> {
         .and_then(|t| t.get("rustc-wrapper"))
         .and_then(|v| v.as_str())
         == Some("sccache");
-    if !valid_wrapper {
+    let valid_mold = !configure_mold
+        || matches!(inspect_existing_linux_linker(&validated), Some(Ok(())));
+    if !valid_wrapper || !valid_mold {
         return Err(ShellError::runtime("Cargo merge validation failed"));
     }
 
@@ -292,6 +455,9 @@ fn global_drift(
     let skip_tools = no_tools || t.tools_skipped == Some(true);
     if !skip_tools {
         for [binary, _] in &want.tools {
+            if !is_tool_applicable(binary) {
+                continue;
+            }
             if !available(binary) {
                 changes.push(DriftEntry {
                     path: binary.clone(),
@@ -309,7 +475,7 @@ fn global_drift(
         }
         match cargo_operation(root) {
             Ok(Some(_)) => changes.push(DriftEntry {
-                path: "Cargo rustc-wrapper".to_string(),
+                path: "Cargo build config".to_string(),
                 status: "configuration pending".to_string(),
             }),
             Ok(None) => {}
@@ -371,7 +537,9 @@ pub fn inspect_global(
         .map(|[binary, formula]| ToolStatusRow {
             binary: binary.clone(),
             formula: formula.clone(),
-            status: if available(binary) {
+            status: if !is_tool_applicable(binary) {
+                "n/a (linux)"
+            } else if available(binary) {
                 if t.owned.contains_key(binary) {
                     "managed"
                 } else {
@@ -454,7 +622,7 @@ fn ensure_tools(
     let missing: Vec<&str> = want
         .tools
         .iter()
-        .filter(|[bin, _]| !available(bin))
+        .filter(|[bin, _]| is_tool_applicable(bin) && !available(bin))
         .map(|[bin, _]| bin.as_str())
         .collect();
     if !missing.is_empty() && !available("brew") {
@@ -464,6 +632,9 @@ fn ensure_tools(
         )));
     }
     for [binary, formula] in &want.tools {
+        if !is_tool_applicable(binary) {
+            continue;
+        }
         if !available(binary) {
             progress_lines.push(format!("[+] Install {formula}"));
             run_command(
@@ -599,6 +770,9 @@ pub fn global_apply(
         if !no_tools {
             let t = read_tools(root)?;
             for [binary, formula] in &want.tools {
+                if !is_tool_applicable(binary) {
+                    continue;
+                }
                 if !available(binary) {
                     tool_actions.push(format!("install {formula}"));
                 } else if upgrade_tools
