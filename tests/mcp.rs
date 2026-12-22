@@ -553,3 +553,22 @@ fn machine_setup_adds_copilot_instructions_next_to_yours() {
     global_apply(home.path(), &catalog, true, false, false, &mut sources).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "My rules\n");
 }
+
+#[test]
+fn machine_protocol_moves_to_the_library_only_next_to_claude() {
+    let home = TempDir::new().unwrap();
+    let mut catalog = inline_catalog();
+    let mut sources = Sources::default();
+    let visible = home.path().join(".agents/skills/engineering-protocol/SKILL.md");
+    let library = ".agent-env/library/skills/engineering-protocol/SKILL.md";
+    for (agents, in_library) in [("cursor", false), ("claude,copilot", true), ("cursor,copilot", false)] {
+        catalog.global.harnesses = Some(list(agents));
+        global_apply(home.path(), &catalog, true, false, false, &mut sources).unwrap();
+        assert_eq!(home.path().join(library).exists(), in_library, "{agents}");
+        assert_eq!(visible.exists(), !in_library, "{agents}");
+        if agents.contains("copilot") {
+            let file = home.path().join(".copilot/copilot-instructions.md");
+            assert_eq!(fs::read_to_string(file).unwrap().contains(library), in_library, "{agents}");
+        }
+    }
+}

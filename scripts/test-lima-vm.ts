@@ -125,8 +125,8 @@ agent-env profile list | head -n 8
 
 echo "=== 3. Test machine apply --no-refresh --no-tools & toml_edit Cargo merge ==="
 agent-env machine apply --no-refresh --no-tools
-test -f "$HOME/.agents/skills/architecture-rules/SKILL.md"
-test -f "$HOME/.agents/skills/engineering-protocol/SKILL.md"
+test -f "$HOME/.agent-env/library/skills/architecture-rules/SKILL.md"
+test -f "$HOME/.agent-env/library/skills/engineering-protocol/SKILL.md"
 test -f "$HOME/.agents/skills/agent-browser/SKILL.md"
 test -f "$HOME/.agents/skills/prototype/SKILL.md"
 test -f "$HOME/.claude/CLAUDE.md"

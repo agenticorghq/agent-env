@@ -8,9 +8,11 @@ use serde_json::{Value, json};
 use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::mcp::{McpServer, reconcile_mcp};
 use crate::engine::model::{
-    DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
-    active_harness_set, build_recipe, expand, is_default_harnesses, normalize_harnesses, stable_key,
-    validate_component, validate_id, validate_manifest, validate_manifest_value, validate_revision,
+    DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe,
+    RecipeScope, SkillLayout,
+    active_harness_set, add_declared_skill, build_recipe, expand, is_default_harnesses,
+    normalize_harnesses, skill_layout_for, skill_policies, stable_key, validate_component,
+    validate_id, validate_manifest, validate_manifest_value, validate_revision,
     validate_source,
 };
 use crate::engine::plugins::{
@@ -21,9 +23,13 @@ use crate::engine::plugins::{
 use crate::engine::render::{
     DriftEntry, Lock, compile_repo, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
 };
+use crate::engine::shared_catalog::{
+    SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
+};
 use crate::engine::sources::{Sources, head, repo_git};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
+use crate::shell::paths::home_dir;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
     lstat, parse_json_file, read_json_or, safe_path, same_path, same_snap, snap_text, snapshot,
@@ -170,6 +176,61 @@ pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
     })
 }
 
+/// Skills that a locked scope's profiles provide, with their policies. `None` when an older lock
+/// does not say and the active catalog lacks one of the profiles.
+pub fn profile_skill_policies(
+    catalog: &Catalog,
+    scope: &RecipeScope,
+) -> Result<Option<BTreeMap<String, String>>, ShellError> {
+    if let Some(known) = &scope.profile_skills {
+        return Ok(Some(known.clone()));
+    }
+    if scope.profiles.iter().any(|n| !catalog.profiles.contains_key(n)) {
+        return Ok(None);
+    }
+    let names = expand(catalog, &scope.profiles)?.skills;
+    Ok(Some(skill_policies(catalog, &names)))
+}
+
+/// Apply a change to a scope's declared skills without touching anything else that is locked there,
+/// so that changing one skill never refreshes the others or needs the profile's catalog.
+fn patch_scope_skills(
+    catalog: &Catalog,
+    prior: &RecipeScope,
+    before: &[DeclaredSkill],
+    after: &[DeclaredSkill],
+) -> Result<RecipeScope, ShellError> {
+    let mut scope = prior.clone();
+    let provided = profile_skill_policies(catalog, &scope)?.ok_or_else(|| {
+        ShellError::runtime_with_help(
+            format!(
+                "Cannot change skills at {}: this lock predates the installed version, and its profiles are not in your catalog: {}",
+                scope.path,
+                scope.profiles.join(", ")
+            ),
+            "Ask someone who has the profile to run `agent-env update` and commit the lock",
+        )
+    })?;
+    for old in before.iter().filter(|s| !after.contains(s)) {
+        match provided.get(&old.name) {
+            // The declaration may have overridden the profile's policy; the profile's applies again.
+            Some(policy) => {
+                if let Some(slot) = scope.skills.iter_mut().find(|s| s.name == old.name) {
+                    slot.policy = policy.clone();
+                }
+            }
+            None => scope.skills.retain(|s| s.name != old.name),
+        }
+    }
+    if !scope.profiles.is_empty() {
+        scope.profile_skills = Some(provided);
+    }
+    for new in after.iter().filter(|s| !before.contains(s)) {
+        add_declared_skill(catalog, &mut scope.skills, new)?;
+    }
+    Ok(scope)
+}
+
 pub fn resolve_recipe(
     catalog: &Catalog,
     m: &Manifest,
@@ -235,6 +296,24 @@ pub fn resolve_recipe(
                             preserved_scopes.push((*prior_scope).clone());
                             continue;
                         }
+                    if let Some(prior_scope) = prior_by_path.get(scope_path.as_str())
+                        && m.components.get(scope_path) == prior_m.components.get(scope_path) {
+                            let declared = |manifest: &Manifest| -> Vec<DeclaredSkill> {
+                                manifest
+                                    .skills
+                                    .iter()
+                                    .filter(|s| s.path == *scope_path)
+                                    .cloned()
+                                    .collect()
+                            };
+                            preserved_scopes.push(patch_scope_skills(
+                                catalog,
+                                prior_scope,
+                                &declared(prior_m),
+                                &declared(m),
+                            )?);
+                            continue;
+                        }
                     if let Some(profs) = m.components.get(scope_path) {
                         changed_manifest
                             .components
@@ -255,10 +334,12 @@ pub fn resolve_recipe(
                     None
                 };
 
+                let kept_plugins = kept_profile_plugins(catalog, m, prior_m, &prior_recipe)?;
+                let locked: BTreeSet<String> = kept_plugins.iter().map(plugin_key).collect();
                 let mut plugin_map: BTreeMap<String, NativePlugin> = BTreeMap::new();
                 let mut plugin_order: Vec<String> = Vec::new();
                 let mut add_plugin = |spec: &NativePlugin, label: &str| -> Result<(), ShellError> {
-                    let k = format!("{}:{}", spec.agent, spec.id);
+                    let k = plugin_key(spec);
                     if let Some(existing) = plugin_map.get(&k) {
                         if stable_key(existing)? != stable_key(spec)? {
                             return Err(ShellError::runtime(format!(
@@ -272,31 +353,12 @@ pub fn resolve_recipe(
                     Ok(())
                 };
 
-                let prior_manifest_keys: BTreeSet<String> = prior_m
-                    .plugins
-                    .iter()
-                    .map(|p| format!("{}:{}", p.agent, p.id))
-                    .collect();
-
-                for s in &preserved_scopes {
-                    let all_known = s.profiles.iter().all(|n| catalog.profiles.contains_key(n));
-                    if all_known {
-                        for pl in &expand(catalog, &s.profiles)?.plugins {
-                            if let Some(spec) = catalog.plugins.get(pl) {
-                                add_plugin(spec, "Profile")?;
-                            }
-                        }
-                    } else {
-                        for p in &prior_recipe.plugins {
-                            let pk = format!("{}:{}", p.agent, p.id);
-                            if !prior_manifest_keys.contains(&pk) {
-                                add_plugin(p, "Locked profile")?;
-                            }
-                        }
-                    }
+                for p in &kept_plugins {
+                    add_plugin(p, "Locked profile")?;
                 }
                 if let Some(ref fc) = fresh_changed {
-                    for p in &fc.plugins {
+                    // Only a refresh moves a plugin that is already locked.
+                    for p in fc.plugins.iter().filter(|p| !locked.contains(&plugin_key(p))) {
                         add_plugin(p, "Profile")?;
                     }
                 }
@@ -323,6 +385,7 @@ pub fn resolve_recipe(
                     .filter(|p| enabled_harnesses.contains(&p.agent))
                     .collect();
 
+                let skill_layout = kept_layout(&prior_recipe, &scopes);
                 return Ok(Recipe {
                     version: prior_recipe.version,
                     architecture: if local {
@@ -333,12 +396,105 @@ pub fn resolve_recipe(
                         catalog.architecture.clone().unwrap_or_default()
                     },
                     harnesses,
+                    skill_layout,
                     scopes,
                     plugins,
                 });
             }
 
-    build_recipe(catalog, m, local)
+    let mut recipe = build_recipe(catalog, m, local)?;
+    if !update && let Some(rec_val) = &lock.recipe {
+        let prior: Recipe = serde_json::from_value(rec_val.clone())
+            .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}")))?;
+        recipe.skill_layout = kept_layout(&prior, &recipe.scopes);
+    }
+    Ok(recipe)
+}
+
+fn plugin_key(p: &NativePlugin) -> String {
+    format!("{}:{}", p.agent, p.id)
+}
+
+/// Plugins that profiles brought in before this change and that still belong, as they are locked.
+/// The active catalog may define these profiles differently, or not at all, so it only decides
+/// which plugins go with a removed profile and which ones a newly enabled agent needs.
+fn kept_profile_plugins(
+    catalog: &Catalog,
+    m: &Manifest,
+    prior_m: &Manifest,
+    prior: &Recipe,
+) -> Result<Vec<NativePlugin>, ShellError> {
+    let names = |m: &Manifest| -> BTreeSet<String> { m.components.values().flatten().cloned().collect() };
+    let remaining = names(m);
+    if remaining.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before = names(prior_m);
+    let removed: BTreeSet<String> = before.difference(&remaining).cloned().collect();
+    let stayed: BTreeSet<String> = before.intersection(&remaining).cloned().collect();
+    // `None` when the active catalog does not have all of these profiles.
+    let provided = |profiles: &BTreeSet<String>| -> Result<Option<Vec<NativePlugin>>, ShellError> {
+        if !profiles.iter().all(|n| catalog.profiles.contains_key(n)) {
+            return Ok(None);
+        }
+        let used = expand(catalog, &profiles.iter().cloned().collect::<Vec<_>>())?;
+        Ok(Some(used.plugins.iter().filter_map(|n| catalog.plugins.get(n)).cloned().collect()))
+    };
+    let still_used = provided(&remaining)?;
+    let by_stayed = provided(&stayed)?;
+    let gone = provided(&removed)?;
+    let has = |list: &[NativePlugin], key: &str| list.iter().any(|p| plugin_key(p) == key);
+    let declared: BTreeSet<String> = prior_m.plugins.iter().map(plugin_key).collect();
+    let belongs = |p: &&NativePlugin| {
+        let key = plugin_key(p);
+        if declared.contains(&key) {
+            // A newly added profile has to agree with the version that the repository declares.
+            return by_stayed.as_ref().is_some_and(|used| has(used, &key));
+        }
+        if still_used.as_ref().is_some_and(|used| has(used, &key)) {
+            return true;
+        }
+        match (&still_used, &gone) {
+            (Some(_), Some(gone)) => !has(gone, &key),
+            // Nothing says whose plugin this is: assume the removed profile's only if the catalog
+            // knows every profile that stays.
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    };
+    let mut kept: Vec<NativePlugin> = prior.plugins.iter().filter(belongs).cloned().collect();
+
+    // The lock leaves out plugins for agents that were not enabled.
+    let had = active_harness_set(prior.harnesses.as_deref());
+    kept.extend(still_used.into_iter().flatten().filter(|p| !had.contains(&p.agent)));
+    Ok(kept)
+}
+
+/// Only a refresh changes where an existing monorepo keeps its skills.
+fn kept_layout(prior: &Recipe, scopes: &[RecipeScope]) -> Option<SkillLayout> {
+    if skill_layout_for(&prior.scopes).is_some() && skill_layout_for(scopes).is_some() {
+        prior.skill_layout
+    } else {
+        skill_layout_for(scopes)
+    }
+}
+
+/// The recipe to report on without changing anything. When the pinned catalog is not available, the
+/// declarations cannot be resolved, so this is what was last applied.
+fn resolve_for_report(
+    catalog: &Catalog,
+    m: &Manifest,
+    lock: &Lock,
+    local: bool,
+) -> Result<Recipe, ShellError> {
+    if m.catalog.is_some() && catalog.shared.is_none() {
+        return match &lock.recipe {
+            Some(rec_val) => serde_json::from_value(rec_val.clone())
+                .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}"))),
+            None => build_recipe(catalog, &Manifest::empty(), local),
+        };
+    }
+    resolve_recipe(catalog.for_scope(local), m, lock, local, false, None)
 }
 
 pub fn validate_paths(root: &Path, manifest: &Manifest) -> Result<(), ShellError> {
@@ -439,8 +595,8 @@ pub fn check_project(
     }
     validate_paths(root, &cur.shared)?;
     validate_paths(root, &cur.local)?;
-    let sr = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let lr = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+    let sr = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    let lr = resolve_for_report(catalog, &cur.local, &cur.local_lock, true)?;
     if validate_only {
         return Ok(CheckResult {
             root: root.to_string_lossy().into_owned(),
@@ -464,6 +620,34 @@ pub struct ApplyProjectOptions {
     pub dry_run: bool,
     pub expected_inputs: Option<BTreeMap<String, Snapshot>>,
     pub no_hooks: bool,
+    /// Catalog skills, as (path, name), whose locked content is replaced by the active catalog's.
+    pub refresh_shared: Vec<(String, String)>,
+    pub refresh_local: Vec<(String, String)>,
+}
+
+fn refresh_catalog_skills(
+    catalog: &Catalog,
+    recipe: &mut Recipe,
+    targets: &[(String, String)],
+) -> Result<(), ShellError> {
+    for (path, name) in targets {
+        let spec = catalog
+            .skills
+            .get(name)
+            .ok_or_else(|| ShellError::runtime(format!("Unknown skill: {name}")))?;
+        for skill in recipe
+            .scopes
+            .iter_mut()
+            .filter(|s| s.path == *path)
+            .flat_map(|s| s.skills.iter_mut())
+            .filter(|s| s.name == *name)
+        {
+            let policy = std::mem::take(&mut skill.policy);
+            *skill = spec.clone();
+            skill.policy = policy;
+        }
+    }
+    Ok(())
 }
 
 pub struct ApplyOutput {
@@ -498,26 +682,38 @@ pub fn apply_project(
     validate_paths(root, &shared)?;
     validate_paths(root, &local)?;
 
-    let sr = resolve_recipe(
+    let mut sr = resolve_recipe(
         catalog,
         &shared,
         &current.shared_lock,
         false,
         options.update,
         Some(&current.shared),
-    )?;
-    let lr = resolve_recipe(
-        catalog,
+    )
+    .map_err(|e| explain_missing(catalog, e))?;
+    let mut lr = resolve_recipe(
+        catalog.for_scope(true),
         &local,
         &current.local_lock,
         true,
         options.update,
         Some(&current.local),
-    )?;
+    )
+    .map_err(explain_missing_local)?;
+    refresh_catalog_skills(catalog, &mut sr, &options.refresh_shared)?;
+    refresh_catalog_skills(catalog.for_scope(true), &mut lr, &options.refresh_local)?;
     preflight_plugins(root, &sr.plugins, &lr.plugins)?;
 
     let prefetched = verify_plugin_sources(root, &sr.plugins, &lr.plugins, sources)?;
-    let sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
+    let mut sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
+    if let Some(pin) = &shared.catalog {
+        let ctx = catalog
+            .shared
+            .as_ref()
+            .filter(|ctx| ctx.saved.source == *pin)
+            .ok_or_else(|| ShellError::runtime("The shared catalog in use is not the pinned one"))?;
+        sw.insert(SHARED_CATALOG_PATH.to_string(), ctx.saved.wanted()?);
+    }
     let lw = compile_repo(
         root,
         &lr,
@@ -699,6 +895,99 @@ pub fn apply_project(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowedSkill {
+    pub name: String,
+    pub path: String,
+    pub personal_path: String,
+}
+
+/// Files of an installed skill, ignoring the receipt that records where it came from.
+fn installed_skill_files(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                walk(base, &path, out)?;
+            } else if entry.file_name() != "AGENTENV-PROVENANCE.json"
+                && entry.file_type()?.is_file()
+            {
+                let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+                out.insert(rel, fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out).ok()?;
+    out.contains_key(Path::new("SKILL.md")).then_some(out)
+}
+
+/// Repository skills that Claude Code ignores because a different personal skill has the same name.
+pub fn shadowed_skills_in(root: &Path, recipe: &Recipe, claude_home: &Path) -> Vec<ShadowedSkill> {
+    if !active_harness_set(recipe.harnesses.as_deref()).contains("claude") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for scope in &recipe.scopes {
+        for skill in scope.skills.iter().filter(|s| s.policy != "private") {
+            let personal = claude_home.join("skills").join(&skill.name);
+            let Some(theirs) = installed_skill_files(&personal) else {
+                continue;
+            };
+            let Ok(base) = recipe.skill_base(scope, skill) else {
+                continue;
+            };
+            // Components share the copy at the root.
+            if !seen.insert(base.clone()) {
+                continue;
+            }
+            if installed_skill_files(&root.join(base)).is_some_and(|ours| ours != theirs) {
+                out.push(ShadowedSkill {
+                    name: skill.name.clone(),
+                    path: scope.path.clone(),
+                    personal_path: personal.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn claude_home() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => home_dir().ok().map(|h| h.join(".claude")),
+    }
+}
+
+pub fn shadowed_skills(root: &Path, catalog: &Catalog) -> Result<Vec<ShadowedSkill>, ShellError> {
+    let Some(home) = claude_home() else {
+        return Ok(Vec::new());
+    };
+    let cur = read_project(root)?;
+    let recipe = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    Ok(shadowed_skills_in(root, &recipe, &home))
+}
+
+pub fn shadow_warning(shadowed: &[ShadowedSkill]) -> Option<String> {
+    if shadowed.is_empty() {
+        return None;
+    }
+    // Components with different versions of a skill share one personal copy.
+    let list: BTreeSet<String> = shadowed
+        .iter()
+        .map(|s| format!("{} ({})", s.name, s.personal_path))
+        .collect();
+    Some(format!(
+        "WARNING: Claude Code will run your personal copy instead of this repository's version of: {}. Remove or rename the personal copy, or bring both to the same version (`agent-env machine apply`, `agent-env update`, `agent-env skill update`).",
+        list.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 pub fn apply_project_with_hooks(
     root: &Path,
     catalog: &Catalog,
@@ -708,6 +997,7 @@ pub fn apply_project_with_hooks(
     let dry_run = options.dry_run;
     let no_hooks = options.no_hooks;
     let mut out = apply_project(root, catalog, options, sources)?;
+    out.warning = shadow_warning(&shadowed_skills(root, catalog)?);
     if dry_run || no_hooks {
         return Ok(out);
     }
@@ -727,9 +1017,13 @@ pub fn apply_project_with_hooks(
                     Some("Gortex tracking requested; graph readiness is not verified.".to_string());
             }
             Err(e) => {
-                out.warning = Some(format!(
+                let failed = format!(
                     "WARNING: Gortex tracking failed (repository desired state was already applied): {e}"
-                ));
+                );
+                out.warning = Some(match out.warning.take() {
+                    Some(prev) => format!("{prev}\n{failed}"),
+                    None => failed,
+                });
             }
         }
     } else {
@@ -771,7 +1065,7 @@ pub fn install_project_profile(
     let mut manifest = cur.shared.clone();
     let target = validate_component(raw_path)?;
     let profile_name = validate_id(raw_profile)?;
-    expand(catalog, std::slice::from_ref(&profile_name))?;
+    expand(catalog, std::slice::from_ref(&profile_name)).map_err(|e| explain_missing(catalog, e))?;
     let entry = manifest.components.entry(target).or_default();
     if !entry.contains(&profile_name) {
         entry.push(profile_name);
@@ -891,43 +1185,69 @@ pub fn install_external_skill(
     args: InstallExternalSkillArgs<'_>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let repo = validate_source(args.repo)?;
+    let revision = match args.revision {
+        Some(r) => validate_revision(r)?,
+        None => head(&repo, Some(&sources.url_resolver()))?,
+    };
+    let git = GitSource {
+        repo,
+        revision,
+        path: args.source_path.to_string(),
+        git_ref: None,
+    };
+    let declared = DeclaredSkill {
+        name: validate_id(args.skill)?,
+        path: validate_component(args.path)?,
+        policy: if args.manual { "manual" } else { "auto" }.to_string(),
+        git: Some(git),
+    };
+    declare_skill(root, catalog, declared, args.local, args.no_hooks, sources)
+}
+
+/// Declare a skill and reconcile. Declaring the same skill from the same source again replaces the
+/// earlier declaration.
+pub fn declare_skill(
+    root: &Path,
+    catalog: &Catalog,
+    declared: DeclaredSkill,
+    local: bool,
+    no_hooks: bool,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
     let cur = read_project(root)?;
-    let mut manifest = if args.local {
+    let mut manifest = if local {
         cur.local.clone()
     } else {
         cur.shared.clone()
     };
-    let target = validate_component(args.path)?;
-    let repo = validate_source(args.repo)?;
-    let name = validate_id(args.skill)?;
-    validate_relative(args.source_path, false)?;
-    if manifest
+    let slot = manifest
         .skills
-        .iter()
-        .any(|s| s.name == name && s.path == target)
-    {
-        return Err(ShellError::runtime("Skill already declared"));
+        .iter_mut()
+        .find(|s| s.name == declared.name && s.path == declared.path);
+    match slot {
+        Some(existing) => {
+            let repo = |s: &DeclaredSkill| s.git.as_ref().map(|g| g.repo.clone());
+            if repo(existing) != repo(&declared) {
+                return Err(ShellError::runtime_with_help(
+                    format!(
+                        "Skill already declared from {}: {}",
+                        repo(existing).unwrap_or_else(|| "the catalog".to_string()),
+                        declared.name
+                    ),
+                    "Remove it first with `agent-env skill remove`",
+                ));
+            }
+            *existing = declared;
+        }
+        None => manifest.skills.push(declared),
     }
-    let rev = match args.revision {
-        Some(r) => validate_revision(r)?,
-        None => head(&repo, Some(&sources.url_resolver()))?,
-    };
-    manifest.skills.push(DeclaredSkill {
-        name,
-        path: target,
-        policy: if args.manual { "manual" } else { "auto" }.to_string(),
-        git: GitSource {
-            repo,
-            revision: rev,
-            path: args.source_path.to_string(),
-        },
-    });
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),
-        no_hooks: args.no_hooks,
+        no_hooks,
         ..Default::default()
     };
-    if args.local {
+    if local {
         opts.local = Some(manifest);
     } else {
         opts.shared = Some(manifest);
@@ -1179,12 +1499,15 @@ pub struct ProjectInspection {
     pub local_skills: Vec<DeclaredSkill>,
     pub desired_plugins: Vec<ScopedPlugin>,
     pub mcp_servers: Vec<McpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_catalog: Option<GitSource>,
     pub workspace_validations: BTreeMap<String, ValidationEntry>,
     pub native_receipts: BTreeMap<String, NativePluginReceipt>,
     pub live_native: Option<Vec<LivePluginEntry>>,
     pub files: Vec<FileInventoryRow>,
     pub drift: Vec<DriftEntry>,
     pub native_pending: Vec<String>,
+    pub shadowed_skills: Vec<ShadowedSkill>,
     pub inherited: String,
     pub configured: bool,
 }
@@ -1262,8 +1585,8 @@ pub fn inspect_project(
     live: bool,
 ) -> Result<ProjectInspection, ShellError> {
     let cur = read_project(root)?;
-    let s = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let l = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+    let s = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    let l = resolve_for_report(catalog, &cur.local, &cur.local_lock, true)?;
 
     let mut managed = cur.shared_lock.files.clone();
     managed.extend(cur.local_lock.files.clone());
@@ -1376,12 +1699,16 @@ pub fn inspect_project(
         local_skills: cur.local.skills,
         desired_plugins,
         mcp_servers: cur.shared.mcp,
+        shared_catalog: cur.shared.catalog,
         workspace_validations,
         native_receipts: receipts,
         live_native,
         files: inventory(root, &prefixes, &managed)?,
         drift: drift_entries,
         native_pending,
+        shadowed_skills: claude_home()
+            .map(|h| shadowed_skills_in(root, &s, &h))
+            .unwrap_or_default(),
         inherited: "Machine configuration is separate; run agent-env machine info".to_string(),
         configured: cur.has_shared || cur.has_local,
     })

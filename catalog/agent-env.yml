@@ -600,6 +600,11 @@ global:
     - codebase-design
     - improve-codebase-architecture
     - prototype
+  # Every profile installs these too. The machine copy goes to ~/.agent-env/library/ so that it
+  # cannot replace the version a repository has locked.
+  library:
+    - engineering-protocol
+    - architecture-rules
   plugins: []
   tools:
     gortex: zzet/tap/gortex

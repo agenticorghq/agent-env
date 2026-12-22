@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::git_source::validate_ref;
 use crate::engine::mcp::{McpServer, validate_servers};
 use crate::engine::persona::PersonaSettings;
+use crate::engine::shared_catalog::SharedContext;
+pub use crate::engine::git_source::validate_source;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{sha256_hex, validate_relative};
 
@@ -19,8 +22,6 @@ pub const DEFAULT_HARNESSES: [&str; 3] = ["claude", "codex", "antigravity"];
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,95}$").unwrap());
 static COMP_SEG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$").unwrap());
-static SOURCE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$").unwrap());
 static REV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$").unwrap());
 static CONTROL_CHARS_RE: LazyLock<Regex> =
@@ -35,7 +36,7 @@ static FM_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)^name:\s*['"]?([a-z0-9_-]+)['"]?\s*$"#).unwrap());
 
 pub static MANAGED_REPO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|\.cursor/agents/.+|\.github/agents/.+\.agent\.md|AGENTS\.md|CLAUDE\.md)$|^(?:\.mcp\.json|\.cursor/mcp\.json|\.codex/config\.toml|\.agents/mcp_config\.json)$").unwrap()
+    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|\.cursor/agents/.+|\.github/agents/.+\.agent\.md|AGENTS\.md|CLAUDE\.md)$|^(?:\.mcp\.json|\.cursor/mcp\.json|\.codex/config\.toml|\.agents/mcp_config\.json|\.agents/catalog\.json)$").unwrap()
 });
 pub static MANAGED_HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\.agents/skills/.+|\.claude/(?:skills/.+|CLAUDE\.md)|\.codex/AGENTS\.md|\.copilot/copilot-instructions\.md|\.gemini/(?:GEMINI\.md|config/skills/.+|config/plugins/.+|antigravity-cli/skills/.+)|\.agent-env/library/.+)$").unwrap()
@@ -58,6 +59,27 @@ pub struct GitSource {
     pub repo: String,
     pub revision: String,
     pub path: String,
+    /// Branch or tag that `skill update` follows (default branch when absent). A full commit SHA
+    /// keeps the skill on that commit.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+}
+
+impl GitSource {
+    pub fn validate(&self) -> Result<(), ShellError> {
+        validate_source(&self.repo)?;
+        validate_revision(&self.revision)?;
+        validate_relative(&self.path, true)?;
+        if let Some(r) = &self.git_ref {
+            validate_ref(r)?;
+        }
+        Ok(())
+    }
+
+    /// Same content, whatever branch or tag each one follows.
+    pub fn same_content(&self, other: &Self) -> bool {
+        (&self.repo, &self.revision, &self.path) == (&other.repo, &other.revision, &other.path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +97,9 @@ pub struct DeclaredSkill {
     pub name: String,
     pub path: String,
     pub policy: String,
-    pub git: GitSource,
+    /// Absent for a skill taken from the active catalog by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +122,9 @@ pub struct Manifest {
     pub plugins: Vec<NativePlugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<McpServer>,
+    /// Team catalog for this repository: the folder that holds its catalog.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<GitSource>,
 }
 
 impl Manifest {
@@ -109,6 +136,7 @@ impl Manifest {
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp: Vec::new(),
+            catalog: None,
         }
     }
 
@@ -157,6 +185,8 @@ pub struct OverlayMeta {
     pub overridden_skills: BTreeSet<String>,
     pub custom_plugins: BTreeSet<String>,
     pub overridden_plugins: BTreeSet<String>,
+    /// Skills the user listed in `global.skills` themselves.
+    pub global_skills: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +194,11 @@ pub struct GlobalCatalogSection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
     pub skills: Vec<String>,
+    /// Global skills that repository profiles also install. They are written to
+    /// `~/.agent-env/library/` instead of a discovery directory, because Claude Code prefers a
+    /// personal skill over a repository skill with the same name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub library: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<String>,
     pub tools: Vec<[String; 2]>,
@@ -186,14 +221,54 @@ pub struct Catalog {
     pub profiles: BTreeMap<String, ProfileSpec>,
     #[serde(skip)]
     pub overlay: OverlayMeta,
+    /// Set when the repository pins a shared catalog, which this catalog then includes.
+    #[serde(skip)]
+    pub shared: Option<Arc<SharedContext>>,
+}
+
+impl Catalog {
+    /// The catalog for a repository's shared or ignored personal declarations.
+    pub fn for_scope(&self, local: bool) -> &Catalog {
+        match &self.shared {
+            Some(ctx) if local => &ctx.personal,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecipeScope {
     pub path: String,
     pub profiles: Vec<String>,
+    /// Policy of each skill that the profiles provide, so that a declared skill can be changed or
+    /// removed later without the profile's catalog. Absent in locks from older versions.
+    #[serde(
+        rename = "profileSkills",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile_skills: Option<BTreeMap<String, String>>,
     pub skills: Vec<Skill>,
     pub agents: Vec<Specialist>,
+}
+
+impl Skill {
+    /// Both install the same files, whatever branch or tag each one follows.
+    fn same_files(&self, other: &Self) -> bool {
+        let same_source = match (&self.git, &other.git) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (a, b) => a == b,
+        };
+        same_source && self.files == other.files && self.policy == other.policy
+    }
+}
+
+/// Where a repository with components keeps its skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillLayout {
+    /// Once at the repository root, where agents started there or in a component look.
+    Root,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,8 +277,54 @@ pub struct Recipe {
     pub architecture: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
+    /// Absent when every scope is the root, and in locks from versions that kept a copy in each
+    /// component. Those locks keep their layout until their profiles are refreshed.
+    #[serde(rename = "skillLayout", default, skip_serializing_if = "Option::is_none")]
+    pub skill_layout: Option<SkillLayout>,
     pub scopes: Vec<RecipeScope>,
     pub plugins: Vec<NativePlugin>,
+}
+
+/// The layout for a newly resolved recipe.
+pub fn skill_layout_for(scopes: &[RecipeScope]) -> Option<SkillLayout> {
+    scopes.iter().any(|s| s.path != ".").then_some(SkillLayout::Root)
+}
+
+impl Recipe {
+    /// The scope directory that holds a skill. In the root layout this is the repository root,
+    /// unless components need different content there: then each keeps its own.
+    pub fn skill_home<'a>(&self, scope: &'a RecipeScope, skill: &Skill) -> &'a str {
+        if self.skill_layout.is_none() {
+            return &scope.path;
+        }
+        let mut same_place = self
+            .scopes
+            .iter()
+            .flat_map(|s| s.skills.iter().map(move |k| (s.path.as_str(), k)))
+            .filter(|(_, k)| {
+                k.name == skill.name && (k.policy == "private") == (skill.policy == "private")
+            });
+        let fits_root = match same_place.clone().find(|(path, _)| *path == ".") {
+            Some((_, root)) => root.same_files(skill),
+            None => same_place.all(|(_, k)| k.same_files(skill)),
+        };
+        if fits_root { "." } else { &scope.path }
+    }
+
+    /// Repository-relative directory of an installed skill.
+    pub fn skill_base(&self, scope: &RecipeScope, skill: &Skill) -> Result<String, ShellError> {
+        skill_base(self.skill_home(scope, skill), &skill.name, &skill.policy)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSkill {
+    #[serde(flatten)]
+    pub skill: Skill,
+    /// Kept in `~/.agent-env/library/`, outside automatic discovery. v0.2.0 ignores this field and
+    /// treats the skill as an ordinary one, so `machine rollback` keeps working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +334,7 @@ pub struct GlobalRecipe {
     pub protocol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
-    pub skills: Vec<Skill>,
+    pub skills: Vec<GlobalSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<NativePlugin>,
     pub tools: Vec<[String; 2]>,
@@ -290,13 +411,6 @@ pub fn validate_component(v: &str) -> Result<String, ShellError> {
                 return Err(ShellError::runtime(format!("Invalid component path: {v}")));
             }
         }
-    }
-    Ok(v.to_string())
-}
-
-pub fn validate_source(v: &str) -> Result<String, ShellError> {
-    if !SOURCE_RE.is_match(v) {
-        return Err(ShellError::runtime("Use a GitHub owner/repository source"));
     }
     Ok(v.to_string())
 }
@@ -445,9 +559,7 @@ pub fn validate_skill(s: &Skill) -> Result<(), ShellError> {
     }
     match (&s.git, &s.files) {
         (Some(git), None) => {
-            validate_source(&git.repo)?;
-            validate_revision(&git.revision)?;
-            validate_relative(&git.path, false)?;
+            git.validate()?;
         }
         (None, Some(files)) => {
             let skill_md = files
@@ -481,7 +593,7 @@ pub fn validate_manifest_value(raw: &Value, local: bool) -> Result<Manifest, She
     if obj.get("schema").and_then(|v| v.as_u64()) != Some(1) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
-    let allowed = ["schema", "harnesses", "components", "skills", "plugins", "mcp"];
+    let allowed = ["schema", "harnesses", "components", "skills", "plugins", "mcp", "catalog"];
     if !obj.keys().all(|k| allowed.contains(&k.as_str())) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
@@ -522,6 +634,14 @@ pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
         ));
     }
     validate_servers(&m.mcp)?;
+    if let Some(pin) = &m.catalog {
+        if local {
+            return Err(ShellError::runtime(
+                "A shared catalog belongs in shared .agents/env.json, not local override",
+            ));
+        }
+        pin.validate()?;
+    }
     for (p, names) in &m.components {
         validate_component(p)?;
         let uniq: BTreeSet<&String> = names.iter().collect();
@@ -539,9 +659,9 @@ pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
         if !matches!(s.policy.as_str(), "auto" | "manual" | "private") {
             return Err(ShellError::runtime("Invalid skill loading policy"));
         }
-        validate_source(&s.git.repo)?;
-        validate_revision(&s.git.revision)?;
-        validate_relative(&s.git.path, false)?;
+        if let Some(git) = &s.git {
+            git.validate()?;
+        }
         let k = format!("{}:{}", s.path, s.name);
         if !seen_skills.insert(k.clone()) {
             return Err(ShellError::runtime(format!("Duplicate skill: {k}")));
@@ -671,6 +791,59 @@ pub fn expand(catalog: &Catalog, names: &[String]) -> Result<ExpandedProfile, Sh
     })
 }
 
+/// Add a declared skill to a scope's skills. A catalog skill that a profile already provides only
+/// changes its policy; a Git skill must match what the profile provides.
+pub fn add_declared_skill(
+    catalog: &Catalog,
+    skills: &mut Vec<Skill>,
+    declared: &DeclaredSkill,
+) -> Result<(), ShellError> {
+    let existing = skills.iter_mut().find(|v| v.name == declared.name);
+    let Some(git) = &declared.git else {
+        if let Some(existing) = existing {
+            existing.policy = declared.policy.clone();
+            return Ok(());
+        }
+        let mut spec = catalog.skills.get(&declared.name).cloned().ok_or_else(|| {
+            ShellError::runtime(format!(
+                "Unknown skill: {} (declared by name, but not in the active catalog)",
+                declared.name
+            ))
+        })?;
+        spec.policy = declared.policy.clone();
+        skills.push(spec);
+        return Ok(());
+    };
+    if let Some(existing) = existing {
+        let same = existing.policy == declared.policy
+            && existing.git.as_ref().is_some_and(|g| g.same_content(git));
+        if !same {
+            return Err(ShellError::runtime_with_help(
+                format!("External skill conflicts with profile: {}", declared.name),
+                format!(
+                    "The profile provides another version. Remove the separate declaration with `agent-env skill remove {} --path {}` to use the profile's",
+                    declared.name, declared.path
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    skills.push(Skill {
+        name: declared.name.clone(),
+        policy: declared.policy.clone(),
+        git: Some(git.clone()),
+        files: None,
+    });
+    Ok(())
+}
+
+pub fn skill_policies(catalog: &Catalog, names: &[String]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .map(|n| (n.clone(), catalog.skills[n].policy.clone()))
+        .collect()
+}
+
 pub fn build_recipe(
     catalog: &Catalog,
     manifest: &Manifest,
@@ -702,10 +875,12 @@ pub fn build_recipe(
             .or_insert_with(|| RecipeScope {
                 path: scope_path.clone(),
                 profiles: Vec::new(),
+                profile_skills: None,
                 skills: Vec::new(),
                 agents: Vec::new(),
             });
         scope.profiles = p.profiles;
+        scope.profile_skills = Some(skill_policies(catalog, &p.skills));
         scope.skills = p
             .skills
             .iter()
@@ -740,25 +915,11 @@ pub fn build_recipe(
             .or_insert_with(|| RecipeScope {
                 path: s.path.clone(),
                 profiles: Vec::new(),
+                profile_skills: None,
                 skills: Vec::new(),
                 agents: Vec::new(),
             });
-        let spec = Skill {
-            name: s.name.clone(),
-            policy: s.policy.clone(),
-            git: Some(s.git.clone()),
-            files: None,
-        };
-        if let Some(existing) = scope.skills.iter().find(|v| v.name == s.name) {
-            if stable_key(existing)? != stable_key(&spec)? {
-                return Err(ShellError::runtime(format!(
-                    "External skill conflicts with profile: {}",
-                    s.name
-                )));
-            }
-        } else {
-            scope.skills.push(spec);
-        }
+        add_declared_skill(catalog, &mut scope.skills, s)?;
     }
 
     for scope in scopes.values() {
@@ -781,6 +942,7 @@ pub fn build_recipe(
         )?)
     };
     let enabled = active_harness_set(harnesses.as_deref());
+    let scopes: Vec<RecipeScope> = scopes.into_values().collect();
     let filtered_plugins: Vec<NativePlugin> = plugin_map
         .into_values()
         .filter(|p| enabled.contains(&p.agent))
@@ -794,7 +956,8 @@ pub fn build_recipe(
             catalog.architecture.clone().unwrap_or_default()
         },
         harnesses,
-        scopes: scopes.into_values().collect(),
+        skill_layout: skill_layout_for(&scopes),
+        scopes,
         plugins: filtered_plugins,
     })
 }
@@ -842,7 +1005,7 @@ pub fn posix_relative(from: &str, to: &str) -> String {
     }
 }
 
-pub fn skill_base(scope_path: &str, name: &str, policy: &str) -> Result<String, ShellError> {
+fn skill_base(scope_path: &str, name: &str, policy: &str) -> Result<String, ShellError> {
     let comp = validate_component(scope_path)?;
     let safe_name = validate_id(name)?;
     let dir = if policy == "private" {
@@ -890,6 +1053,9 @@ pub fn validate_recipe_value(raw: &Value, global: bool) -> Result<(), ShellError
         if has_harnesses {
             expected.push("harnesses");
         }
+        if obj.contains_key("skillLayout") {
+            expected.push("skillLayout");
+        }
         let mut actual: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
         actual.sort();
         expected.sort();
@@ -912,7 +1078,7 @@ pub fn validate_global_recipe(r: &GlobalRecipe) -> Result<(), ShellError> {
         normalize_harnesses(h)?;
     }
     let mut seen_skills = BTreeSet::new();
-    for s in &r.skills {
+    for GlobalSkill { skill: s, .. } in &r.skills {
         validate_skill(s)?;
         if s.policy == "private" {
             return Err(ShellError::runtime(format!(

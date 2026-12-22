@@ -36,16 +36,20 @@ agent-env profile install svelte --path apps/web
 agent-env profile install rust-backend --path services/api
 ```
 
-Then run `claude`, `codex`, or `agy` at the repo root as usual. A repo configures those three by default. To choose others, pass `--harnesses claude,cursor` (or `copilot`, `all`) on `profile install` or `apply`.
+Each skill is stored once, at the repo root, however many components use it.
+
+Then run `claude`, `codex`, or `agy` in the repo root or in a component. A repo configures those three by default. To choose others, pass `--harnesses claude,cursor` (or `copilot`, `all`) on `profile install` or `apply`.
 
 ## 4. Customize
 
 Add a skill or plugin to one repo (add `--local` to keep it personal and git-ignored), or install them for your whole machine:
 
 ```sh
-agent-env skill install owner/repo --skill name --source-path skills/name
+agent-env skill install svelte-5                    # From the built-in catalog
+agent-env skill install owner/repo --skill name     # From GitHub, or any Git URL, private ones too
+agent-env skill outdated                            # Then `skill update` to move to newer versions
 agent-env plugin install supabase@supabase-agent-skills --source supabase/agent-skills
-agent-env machine skill install owner/repo --skill name --source-path skills/name
+agent-env machine skill install owner/repo --skill name
 agent-env machine plugin install supabase@supabase-agent-skills --source supabase/agent-skills
 ```
 
@@ -63,6 +67,15 @@ agent-env profile create    # Guided prompt for your coding agent
 agent-env persona create    # Guided prompt for a custom persona
 agent-env catalog create    # Guided prompt for a full bundle
 ```
+
+Share your profiles with a team by pinning a catalog in the repo. Everyone who clones it can then install and update them, with no setup of their own:
+
+```sh
+agent-env catalog use acme/agent-catalog    # A Git repository with a catalog.json
+agent-env catalog update                    # Later: move to its newest version
+```
+
+[How to create a shared catalog](docs/reference.md#shared-team-catalogs)
 
 ## Docs
 
