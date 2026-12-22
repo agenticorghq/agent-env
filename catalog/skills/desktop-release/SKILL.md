@@ -55,9 +55,9 @@ The Mac App Store uses different certificates, requires the sandbox, and does no
 
 ## Linux
 
-Build on the oldest distribution supported, because glibc is forward compatible only. Declare
-runtime dependencies. Check the desktop entry, icon and MIME types. Publish checksums and sign the
-repository or artifacts.
+Build on the oldest distribution supported, because a binary needs at least the glibc version it was
+built against. Declare runtime dependencies. Check the desktop entry, icon and MIME types. Publish
+checksums and sign the repository or artifacts.
 
 ## Updates
 

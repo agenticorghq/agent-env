@@ -17,7 +17,6 @@ Check the project's browser support policy before using a recent CSS or JavaScri
 
 - Use the element that already has the behavior: `button` for actions, `a href` for navigation,
   `dialog`, `details`, `label`, `fieldset`, `table` for data.
-- One `h1`, headings in order, landmarks (`main`, `nav`, `header`). No `div` with a click handler.
 - Every input has a visible label, the right `type`, `autocomplete` and `inputmode`. A placeholder
   is not a label.
 - Use ARIA only when no element fits. Wrong ARIA is worse than none.
@@ -26,7 +25,8 @@ Check the project's browser support policy before using a recent CSS or JavaScri
 
 - Start at 320 px and add space. Use grid and flex with `minmax`, `clamp` and `gap`, not fixed
   widths. Prefer container queries for components.
-- Use logical properties and `rem`. The page must work at 200% zoom without horizontal scrolling.
+- Use logical properties and `rem`. The page must work with text at 200%, and at 400% zoom (320 px)
+  without horizontal scrolling.
 - Test with a very long name, an empty value, 0, 1 and 1,000 items, and a language that runs longer
   than English.
 - Interactive targets are at least 24 by 24 CSS pixels, and 44 for touch.

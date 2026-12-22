@@ -101,6 +101,19 @@ impl PersonaSettings {
                 }
             }
         }
+        for (agent, allowed) in &self.tools {
+            let denied = self.disallowed_tools.get(agent);
+            // `Bash(git log *)` is removed when the bare `Bash` tool is disallowed.
+            let is_denied = |name: &String| {
+                let bare = name.split('(').next().unwrap_or(name);
+                denied.is_some_and(|d| d.iter().any(|n| n == bare))
+            };
+            if allowed.iter().all(is_denied) {
+                return Err(ShellError::runtime(format!(
+                    "{label} disallows every tool that tools.{agent} allows"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -327,6 +340,13 @@ mod tests {
             (json!({"tools": {"antigravity": ["Read"]}}), "invalid tool name"),
             (json!({"disallowedTools": {"antigravity": ["edit_file"]}}), "not supported"),
             (json!({"disallowedTools": {"claude": ["Bash(rm *)"]}}), "whole tool"),
+            (
+                json!({
+                    "tools": {"claude": ["Read", "Bash(git log *)"]},
+                    "disallowedTools": {"claude": ["Bash", "Read"]}
+                }),
+                "disallows every tool",
+            ),
         ] {
             let err = overlay(PersonaSettings::default(), raw.clone())
                 .expect_err(&format!("{raw} must be rejected"))

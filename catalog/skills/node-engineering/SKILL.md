@@ -13,11 +13,11 @@ For browser code use `web-engineering` or the framework skill.
   the Docker base image. Use the package manager that owns the lockfile.
 - How TypeScript runs: compiled to `dist`, bundled, or run directly by Node.
 
-Checked December 2026: Node 24 and 26 are LTS lines; use 24 or 26 for new services, and plan moves
-off 22. TypeScript is at 7.x. It no longer accepts `baseUrl`, `moduleResolution: node` or `target:
-es5`, and `types` defaults to `[]`, so list `"node"`. Tools that used the 6.x compiler API may lag:
-check that the linter supports the installed version before upgrading. Install with `npm install
-<name>` so the registry supplies the version.
+Checked December 2026: Node 26 is the active LTS: use it for new services. 24 is in maintenance
+until April 2028; plan moves off 22. TypeScript is at 7.x. It no longer accepts `baseUrl`,
+`moduleResolution: node` or `target: es5`, and `types` defaults to `[]`, so list `"node"`.
+typescript-eslint does not support 7 yet, so stay on 6.0 where its typed rules matter. Install with
+`npm install <name>` so the registry supplies the version.
 
 ## TypeScript
 
@@ -51,9 +51,10 @@ check that the linter supports the installed version before upgrading. Install w
 
 ## Streams
 
-Use `pipeline` from `node:stream/promises`, never bare `.pipe()`, so errors propagate and
-backpressure holds. Count bytes yourself when the body is not buffered: framework body limits may
-not apply.
+Use `pipeline` from `node:stream/promises`, so errors propagate and backpressure holds. On failure
+it destroys every stream. When the source is a request that still needs an error response, use
+`.pipe()` with `finished` on each stream instead, and test that the client receives the error. Count
+bytes yourself when the body is not buffered: framework body limits may not apply.
 
 ## node-postgres
 

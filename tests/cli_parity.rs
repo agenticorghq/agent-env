@@ -271,7 +271,7 @@ fn cli_persona_model_and_tools_flags() {
         "create", "auditor", "--description", "Audits", "--skills", "api-security",
         "--model", "claude=sonnet", "--model", "codex=gpt-x",
         "--tools", "claude=Read,Agent(worker, researcher)",
-        "--disallowed-tools", "claude=Edit",
+        "--disallowed-tools", " claude = Edit ",
     ])
     .success();
     persona(&["create", "auditor", "--model", "codex="]).success();
@@ -292,6 +292,9 @@ fn cli_persona_model_and_tools_flags() {
     persona(&["create", "auditor", "--model", "sonnet"])
         .code(2)
         .stderr(predicate::str::contains("<agent>=<value>"));
+    persona(&["create", "auditor", "--tools", "claude=,"])
+        .code(2)
+        .stderr(predicate::str::contains("use --tools claude= to clear it"));
     persona(&["create", "auditor", "--tools", "codex=shell"])
         .failure()
         .stderr(predicate::str::contains("not supported"));

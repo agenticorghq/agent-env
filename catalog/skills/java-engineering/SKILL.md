@@ -1,6 +1,6 @@
 ---
 name: java-engineering
-description: "Use when writing or reviewing Java on the server: Spring Boot services, Spring Data JPA or Hibernate, transactions, virtual threads, Maven or Gradle builds, JUnit tests, or Java and Spring Boot upgrades."
+description: "Use when writing or reviewing Java on the server: Spring Boot services, Spring Data JPA or Hibernate, transactions, virtual threads, server builds with Maven or Gradle, JUnit tests, or Java and Spring Boot upgrades."
 ---
 
 # Java engineering
@@ -8,14 +8,14 @@ description: "Use when writing or reviewing Java on the server: Spring Boot serv
 ## Read first
 
 - `pom.xml` or `build.gradle(.kts)`, `gradle/libs.versions.toml` and the wrapper: Java release,
-  Spring Boot version, plugins. Build with `./mvnw` or `./gradlew`.
+  Spring Boot version, plugins. Build with `./mvnw` or `./gradlew` when the project has a wrapper.
 - One existing controller, service and test. Match their layering and whether the project uses
   Lombok, MapStruct or records.
 
-Checked December 2026: Java 25 is the current LTS. Spring Boot 4.1 is the supported line; 3.5 left
-open-source support in June 2026 and 4.0 leaves it at the end of 2026. Start new services on 4.1,
-not 3.x. Look up the latest patch at `start.spring.io` or Maven Central, and let the Boot BOM set
-library versions.
+Checked December 2026: Java 25 is the current LTS. Spring Boot 4.2 is current. 4.1 is supported
+until July 2027, 4.0 until the end of 2026, and 3.5 left open-source support in June 2026. Start new
+services on 4.2, not 3.x. Look up the latest patch at `start.spring.io` or Maven Central, and let
+the Boot BOM set library versions.
 
 ## Spring Boot 4 names
 
@@ -30,7 +30,8 @@ Code written from memory is usually 3.x. In 4.x:
 | `com.fasterxml.jackson.databind` | `tools.jackson.databind`; annotations stay in `com.fasterxml.jackson.annotation` |
 | `ObjectMapper` bean | `JsonMapper` bean |
 | `@MockBean`, `@SpyBean` | `@MockitoBean`, `@MockitoSpyBean` |
-| MockMvc from `@SpringBootTest` alone | add `@AutoConfigureMockMvc` |
+| `RestClient.Builder` from the web starter | `spring-boot-starter-restclient` |
+| `TestRestTemplate` from `@SpringBootTest` | `RestTestClient` with `@AutoConfigureRestTestClient` |
 
 On an existing 3.x project keep the 3.x names, and mention that it is out of support. Upgrading is a
 separate change.
@@ -96,10 +97,9 @@ alternatives. `Optional` as a return type only. `BigDecimal` from strings, compa
 ./mvnw dependency:tree    # after dependency changes
 ```
 
-- Test repositories against the real engine with Testcontainers and `@ServiceConnection`. H2 accepts
-  SQL that PostgreSQL rejects and the reverse.
-- Prefer narrow slices (`@WebMvcTest`, `@DataJpaTest` with `replace = NONE`) plus one
-  `@SpringBootTest` per main flow.
+- Test repositories against the real engine with Testcontainers and `@ServiceConnection`, or a local
+  instance where Docker is not available. H2 accepts SQL that PostgreSQL rejects and the reverse.
+- Prefer narrow slices (`@WebMvcTest`, `@DataJpaTest`) plus one `@SpringBootTest` per main flow.
 - Start the application once: wiring and property errors appear only there.
 
 Report which tests ran on a real database, and the Boot and Java versions used.

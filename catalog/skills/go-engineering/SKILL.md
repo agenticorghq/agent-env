@@ -18,8 +18,7 @@ patterns; run it as a separate commit. Add modules with `go get <module>@latest`
 
 ## Design
 
-- Packages are named for what they provide, not `util`, `common` or `models`. Use `internal/` for
-  everything that is not public API.
+- Use `internal/` for everything that is not public API.
 - Define an interface where it is used, with the methods that caller needs. Return concrete types.
 - Pass dependencies through constructors. No package-level clients, no `init` with side effects.
 - `main` parses config, calls `run(ctx) error`, and is the only place that exits.
@@ -30,7 +29,6 @@ patterns; run it as a separate commit. Add modules with `go get <module>@latest`
   `errors.As`.
 - Handle an error once: log it or return it, not both.
 - An interface holding a nil pointer is not nil. Return a literal `nil`, not a typed nil `*MyError`.
-- Panics are for programmer errors, not input.
 
 ## Concurrency
 
@@ -66,9 +64,10 @@ patterns; run it as a separate commit. Add modules with `go get <module>@latest`
 - Everything in a transaction goes through `tx`. A stray `pool.Query` runs outside it and can
   deadlock a small pool.
 - Set the pool size. Defaults are per process, and the total across pods must fit the database.
-- A nil slice encodes as JSON `null`. Return an empty slice if clients expect `[]`.
-- `omitempty` drops zero values. Use a pointer, or `omitzero`, when absent and zero mean different
-  things.
+- `encoding/json` encodes a nil slice as `null`. Return an empty slice if clients expect `[]`.
+- Its `omitempty` drops `0` and `false`. Use a pointer when absent and zero mean different things.
+- In `encoding/json/v2` a nil slice is `[]`, and `omitempty` drops only `null`, `""`, `[]` and `{}`.
+  Moving an existing API to v2 changes its contract.
 
 ## Tests
 

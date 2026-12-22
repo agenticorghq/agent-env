@@ -29,10 +29,10 @@ Checked December 2026: React 19 and Next.js 16 are current.
 - Every parallel route slot needs a `default.tsx`.
 
 With `cacheComponents: true`: nothing is cached unless marked `'use cache'`; `dynamic`, `revalidate`
-and `fetchCache` exports are errors; request data (`cookies`, `searchParams`, `params`) must be read
-inside `<Suspense>`; pages stay mounted when hidden, so local state survives navigation. Never read
-the session inside a shared `'use cache'` function. Without the flag, the older route-segment
-options still apply.
+and `fetchCache` exports are errors; request data (`cookies`, `searchParams`, and `params` not
+covered by `generateStaticParams`) must be read inside `<Suspense>`; pages stay mounted when hidden,
+so local state survives navigation. Never read the session inside a shared `'use cache'` function.
+Without the flag, the older route-segment options still apply.
 
 ## Server and client
 

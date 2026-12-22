@@ -9,14 +9,26 @@ Pair with `web-engineering` for semantics, layout and accessibility.
 
 ## Read first
 
-- Versions of `svelte` and `@sveltejs/kit`, `svelte.config.js`, the adapter, the `check` script, and
-  the package manager from the lockfile.
+- Versions of `svelte` and `@sveltejs/kit`, the Kit config, the adapter, the `check` script, and the
+  package manager from the lockfile.
 - Whether the component is in runes mode. A file with any rune is; one with `export let` or `$:` is
   legacy. Do not mix them in a file, and do not migrate working legacy components outside the
   request.
 
-Checked December 2026: the Svelte tools still need the TypeScript 6 compiler API. Do not move a
-Svelte project to TypeScript 7 without checking that `svelte-check` supports it.
+Checked December 2026: SvelteKit 3 is current. Use the names of the installed major:
+
+| SvelteKit 2 | SvelteKit 3 |
+|---|---|
+| `svelte.config.js` | options of `sveltekit()` in `vite.config.*` |
+| `$env/static/private`, `$env/dynamic/private` | `$app/env/private` |
+| `$app/environment` | `$app/env` |
+| `$app/stores` (deprecated) | removed; use `$app/state` |
+| `$lib` | `#lib`, declared under `imports` in `package.json` |
+| `redirect(303, 'https://other.example')` | needs the `external` option |
+
+Stay on TypeScript 6 unless asked. On TypeScript 7, `svelte-check` needs 4.8 or later and
+`@sveltejs/ts-content-mapper` listed under `contentMappers` in `tsconfig.json`; without it,
+`.svelte` files are not checked.
 
 ## Runes
 
@@ -49,7 +61,7 @@ Svelte project to TypeScript 7 without checking that `svelte-check` supports it.
 - **Module state on the server is shared by all users.** Never keep user data in a module variable
   or a global store. Use `event.locals` on the server and context in components.
 - Use `+page.server.ts` for database access, secrets and cookies. A universal `+page.ts` also runs
-  in the browser. Private values come from `$env/*/private` or a `.server` file.
+  in the browser. Private values come from the private env module or a `.server` file.
 - Data returned from `load` is sent to the browser. Return only the needed fields.
 - Use the `fetch` passed to `load`: it forwards cookies and avoids a second request on hydration.
 - Start independent requests together. Avoid `await parent()` before work that does not need it.
@@ -58,7 +70,7 @@ Svelte project to TypeScript 7 without checking that `svelte-check` supports it.
 - Change data with form actions and `use:enhance`. Validate on the server, return `fail(400, {
   errors, values })`, and never send a password back.
 - `redirect()` and `error()` throw. Do not catch them by accident.
-- Use `page` from `$app/state`, not the older `$app/stores`.
+- Use `page` from `$app/state`.
 - `{@html}` does not sanitize.
 
 ## Verify

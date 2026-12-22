@@ -138,14 +138,16 @@ The same settings in JSON (`persona create --stdin`, `catalog create --stdin`), 
 | Setting | Claude Code | Codex | Antigravity |
 |---|---|---|---|
 | `model` | Alias, full model ID or `inherit` | Model ID | `inherit`, `flash` or `pro` |
-| `tools` (only these) | Yes, including `Bash(git log *)` and `mcp__server__*` | Not supported | Yes, exact names |
+| `tools` (permitted tools) | Only these; accepts `Bash(git log *)` and `mcp__server__*` | Not supported | Exact names; see below |
 | `disallowedTools` (all but these) | Yes, bare tool names | Not supported | Not supported |
 
 - Unsupported combinations are rejected instead of being ignored. AgentEnv checks the format, not whether a model or tool exists: a wrong Antigravity tool name can hang the subagent.
+- Antigravity receives `tools` as its permitted-tools list. AgentEnv has not verified that this removes Antigravity's default tools, so do not rely on it as a restriction.
 - A new value replaces the old one for that agent and leaves other agents alone. This also works on built-in personas.
 - Withholding `Edit` and `Write` guides a persona but is not a sandbox: it can still change files through `Bash`.
 - The built-in `architecture-reviewer` and `api-security-reviewer` withhold `Edit`, `Write` and `NotebookEdit` in Claude Code. No built-in persona sets a model.
 - Existing repositories pick up changed settings on `agent-env update`.
+- Upgrade AgentEnv for everyone who works in a repository before using these settings. Older versions do not know them: `apply` drops them from the lock and the agent files, and a personal catalog that contains them is rejected. Clear them before rolling back AgentEnv.
 
 ---
 

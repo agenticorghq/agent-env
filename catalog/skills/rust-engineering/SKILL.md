@@ -28,9 +28,8 @@ version, and enable only the features needed. Commit `Cargo.lock`.
 
 ## Ownership
 
-- Take `&str`, `&[T]` or `&Path`; return owned values. Clone when it makes ownership clear and is
-  not in a hot loop. Do not fight the borrow checker with `Rc<RefCell<_>>`: move the data or split
-  the struct.
+- Clone when it makes ownership clear and is not in a hot loop. Do not fight the borrow checker with
+  `Rc<RefCell<_>>`: move the data or split the struct.
 - Prefer generics or an enum to `Box<dyn Trait>` unless the set is open. Add a trait only when there
   is a second implementation or a real test need.
 

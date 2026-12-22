@@ -25,7 +25,7 @@ Old and new code run together during a deploy, so each migration must work with 
 | Change | Safe way |
 |---|---|
 | Add a required column | Add it nullable or with a constant default, backfill in batches, then add the constraint |
-| Add `NOT NULL`, `CHECK` or a foreign key to a big table | `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a later step. For `NOT NULL`, validate a `CHECK (col IS NOT NULL)` first, then `SET NOT NULL` |
+| Add `NOT NULL`, `CHECK` or a foreign key to a big table | `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a later step. For `NOT NULL` before PostgreSQL 18, validate a `CHECK (col IS NOT NULL)` first, then `SET NOT NULL` |
 | Add an index | `CREATE INDEX CONCURRENTLY`, outside a transaction. If it fails it leaves an `INVALID` index to drop |
 | Rename or change a type | Add new, write both, backfill, switch reads, drop old in a later release |
 | Drop a column | Stop reading and writing it, deploy, then drop |
@@ -63,9 +63,10 @@ Old and new code run together during a deploy, so each migration must work with 
 
 ## Row-level security
 
-- `ENABLE ROW LEVEL SECURITY` does not apply to the table owner. Use `FORCE`, or connect as another
-  role.
-- `USING` filters rows read; `WITH CHECK` guards rows written. An update policy usually needs both.
+- Policies do not apply to the table owner unless `FORCE` is set, and never to superusers or
+  `BYPASSRLS` roles. Connect the application as an ordinary role that does not own the tables.
+- `USING` filters rows read; `WITH CHECK` guards rows written. Without `WITH CHECK`, `USING` covers
+  new rows too; add it when the rule for new rows differs.
 - Test as the application role, for the right tenant, the wrong tenant and no tenant.
 
 ## Verify

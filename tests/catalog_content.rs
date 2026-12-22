@@ -6,10 +6,11 @@ use regex::Regex;
 use serde_json::json;
 use tempfile::TempDir;
 
-use agent_env::engine::catalog::{load_catalog, upsert_specialist};
+use agent_env::engine::catalog::{load_catalog, upsert_profile, upsert_specialist};
 use agent_env::engine::model::{
     Manifest, built_in_catalog, build_recipe, parse_frontmatter, validate_recipe_value,
 };
+use agent_env::engine::persona::PERSONA_SETTING_FIELDS;
 use agent_env::engine::render::{compile_repo, empty_lock};
 use agent_env::engine::sources::Sources;
 
@@ -60,6 +61,53 @@ fn every_profile_builds_a_valid_recipe() {
         validate_recipe_value(&serde_json::to_value(&recipe).unwrap(), false)
             .unwrap_or_else(|e| panic!("profile {name}: {e}"));
     }
+}
+
+#[test]
+fn built_in_persona_keys_are_all_known() {
+    // The settings struct is flattened, so serde cannot reject a misspelled key itself.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/agent-env.yml");
+    let raw: serde_json::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for (name, spec) in raw["specialists"].as_object().unwrap() {
+        for key in spec.as_object().unwrap().keys() {
+            assert!(
+                ["description", "skills", "body"].contains(&key.as_str())
+                    || PERSONA_SETTING_FIELDS.contains(&key.as_str()),
+                "{name}: unknown key {key}"
+            );
+        }
+    }
+    let catalog = built_in_catalog();
+    for name in ["architecture-reviewer", "api-security-reviewer"] {
+        assert_eq!(
+            catalog.specialists[name].settings.disallowed_tools["claude"],
+            ["Edit", "Write", "NotebookEdit"]
+        );
+    }
+}
+
+#[test]
+fn profiles_written_for_the_previous_release_still_load() {
+    // These users list the skills themselves, so a built-in persona must not start needing more.
+    let tmp = TempDir::new().unwrap();
+    let base = built_in_catalog();
+    for (persona, skills) in [
+        ("rust-developer", vec!["rust-cli-vsa", "backend-engineering"]),
+        ("dotnet-developer", vec!["dotnet-engineering", "backend-engineering"]),
+        ("database-engineer", vec!["database-engineering"]),
+        ("architecture-reviewer", vec!["architecture-rules"]),
+        ("api-security-reviewer", vec!["api-security"]),
+    ] {
+        upsert_profile(
+            tmp.path(),
+            &base,
+            &format!("my-{persona}"),
+            &json!({"description": "p", "skills": skills, "agents": [persona]}),
+        )
+        .unwrap_or_else(|e| panic!("{persona}: {e}"));
+    }
+    load_catalog(tmp.path(), &base).unwrap();
 }
 
 #[test]

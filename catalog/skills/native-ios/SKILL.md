@@ -7,9 +7,9 @@ description: "Use when writing or debugging iOS native code for React Native or 
 
 ## Read first
 
-React Native and Expo versions, `Podfile` and `Podfile.lock`, deployment target, Swift version, and
-whether `ios/` is committed or generated. If it is generated (`npx expo prebuild`), manual edits are
-lost: use a config plugin.
+React Native and Expo versions, whether dependencies come from CocoaPods (`Podfile`) or Swift
+Package Manager, deployment target, Swift version, and whether `ios/` is committed or generated. If
+it is generated (`npx expo prebuild`), manual edits are lost: use a config plugin.
 
 ## Choose the approach
 
@@ -52,15 +52,15 @@ New Architecture.
 
 ## Build failures
 
-Read the first error, not the last. Then, in order: `pod install`, clean DerivedData for this
-project, check the Xcode version against the React Native version, check `use_frameworks!`
-compatibility, and check the architecture. Change one thing at a time and keep the `Podfile.lock`
-diff small.
+Read the first error, not the last. Then, in order: `pod install` (CocoaPods projects only), clean
+DerivedData for this project, check the Xcode version against the React Native version, check
+`use_frameworks!` compatibility, and check the architecture. Change one thing at a time and keep the
+`Podfile.lock` diff small.
 
 ## Verify
 
 ```sh
-cd ios && pod install && cd ..
+cd ios && pod install && cd ..    # skip in a Swift Package Manager project
 xcodebuild -workspace ios/App.xcworkspace -scheme App -configuration Release -sdk iphonesimulator build CODE_SIGNING_ALLOWED=NO
 ```
 

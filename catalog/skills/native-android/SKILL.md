@@ -60,7 +60,9 @@ llvm-objdump -p libfoo.so | grep LOAD    # every line: align 2**14 or higher
 
 Release builds rename and remove code. Anything reached by reflection, JNI or serialization needs a
 keep rule, shipped in the library's `consumer-rules.pro`. "Works in debug, crashes in release" is
-usually this: deobfuscate with the build's `mapping.txt`. Do not turn minification off as the fix.
+usually this: deobfuscate with the build's `mapping.txt`. From AGP 9, `-keep class A` no longer
+keeps the default constructor: add `{ <init>(); }` if it is created by reflection. Do not turn
+minification off as the fix.
 
 ## Build failures
 
@@ -71,9 +73,10 @@ raise versions at random.
 ## Verify
 
 ```sh
-cd android && ./gradlew :app:lintRelease :app:testReleaseUnitTest :app:assembleRelease
+cd android && ./gradlew :app:lintRelease :app:testDebugUnitTest :app:assembleRelease
 ```
 
-Install the release build. Test on the oldest supported API and the newest, with rotation,
-permission denied, and "Don't keep activities" on. Signing goes to `android-signing`; keep keystores
-out of the repository. Without the Android SDK, say the code was not compiled.
+AGP 9 creates unit-test tasks only for the tested build type, debug by default. Install the release
+build. Test on the oldest supported API and the newest, with rotation, permission denied, and "Don't
+keep activities" on. Signing goes to `android-signing`; keep keystores out of the repository.
+Without the Android SDK, say the code was not compiled.

@@ -63,7 +63,7 @@ pub enum PersonaCmd {
         #[arg(long, value_name = "AGENT=MODEL")]
         model: Vec<String>,
 
-        /// Only these tools for one agent (claude, antigravity); repeatable, empty value clears
+        /// Permitted tools for one agent (claude, antigravity); repeatable, empty value clears
         #[arg(long, value_name = "AGENT=TOOL,TOOL")]
         tools: Vec<String>,
 
@@ -83,16 +83,23 @@ fn parse_agent_values(flag: &str, values: &[String], is_list: bool) -> Result<Va
     for raw in values {
         let (agent, value) = raw
             .split_once('=')
+            .map(|(agent, value)| (agent.trim(), value.trim()))
             .filter(|(agent, _)| !agent.is_empty())
             .ok_or_else(|| {
                 ShellError::usage(format!("{flag} expects <agent>=<value>, got '{raw}'"))
             })?;
-        let parsed = if value.trim().is_empty() {
+        let parsed = if value.is_empty() {
             Value::Null
         } else if is_list {
-            json!(split_tools(value))
+            let names = split_tools(value);
+            if names.is_empty() {
+                return Err(ShellError::usage(format!(
+                    "{flag} '{raw}' names no tools; use {flag} {agent}= to clear it"
+                )));
+            }
+            json!(names)
         } else {
-            json!(value.trim())
+            json!(value)
         };
         if out.insert(agent.to_string(), parsed).is_some() {
             return Err(ShellError::usage(format!("{flag} sets '{agent}' more than once")));

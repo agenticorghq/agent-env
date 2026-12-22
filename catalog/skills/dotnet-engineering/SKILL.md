@@ -15,7 +15,8 @@ description: "Use when writing or reviewing C# or .NET code: ASP.NET Core APIs, 
 Checked December 2026: .NET 10 (LTS) and .NET 11 (STS) are supported, both until November 2028. .NET
 8 and 9 are out of support. New services target `net10.0` unless the repository says otherwise. Get
 package versions with `dotnet package search <id> --exact-match` or `dotnet add package <id>`; do
-not type a `.0.0` from memory.
+not type a `.0.0` from memory. The newest package can require a newer framework: on `net10.0`, take
+the latest 10.x of EF Core, ASP.NET Core and `dotnet-ef`, not 11.x.
 
 ## Dependency injection
 
@@ -35,6 +36,8 @@ not type a `.0.0` from memory.
 - `AddStandardResilienceHandler()` retries every method, POST included. For non-idempotent calls:
 
 ```csharp
+using Microsoft.Extensions.Http.Resilience;
+
 services.AddHttpClient<PaymentClient>(c => c.BaseAddress = new Uri(options.BaseUrl))
     .AddStandardResilienceHandler(o => o.Retry.DisableForUnsafeHttpMethods());
 ```
@@ -96,8 +99,8 @@ dotnet ef migrations has-pending-model-changes   # if EF Core changed
 dotnet package list --vulnerable --include-transitive
 ```
 
-Test data access against the real engine with Testcontainers. The EF in-memory provider ignores
-constraints, transactions and SQL translation. Use `WebApplicationFactory` for endpoints, replacing
-only outbound clients.
+Test data access against the real engine, with Testcontainers or a local instance. The EF in-memory
+provider ignores constraints, transactions and SQL translation. Use `WebApplicationFactory` for
+endpoints, replacing only outbound clients.
 
 Report which of these ran, and say so if no SDK or container runtime was available.

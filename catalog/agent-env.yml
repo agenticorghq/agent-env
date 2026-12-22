@@ -466,11 +466,11 @@ specialists:
     body: ""
   rust-developer:
     description: Implement Rust modules and backend features.
+    # Adding a skill here breaks user profiles that list this persona with their own skills.
     skills:
-      - rust-engineering
       - rust-cli-vsa
       - backend-engineering
-    body: ""
+    body: Also use `rust-engineering` when it is installed.
   dotnet-developer:
     description: Implement .NET services and backend modules.
     skills:

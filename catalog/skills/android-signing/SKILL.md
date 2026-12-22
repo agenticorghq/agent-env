@@ -43,11 +43,18 @@ android {
             }
         }
     }
+    buildTypes {
+        release { signingConfig = signingConfigs.getByName("release") }
+    }
+}
+tasks.matching { it.name.matches(Regex("package.*Release(Bundle)?")) }.configureEach {
+    val hasKeystore = releaseStore.isPresent
+    doFirst { check(hasKeystore) { "RELEASE_KEYSTORE is not set" } }
 }
 ```
 
-New React Native projects sign release builds with the debug key by default. Check
-`buildTypes.release.signingConfig`.
+New React Native projects set `buildTypes.release.signingConfig` to the debug key: replace that
+line. Run a release build once without the variables and confirm that it fails.
 
 ## Before an upload
 
@@ -64,15 +71,16 @@ New React Native projects sign release builds with the debug key by default. Che
 
 ```sh
 ./gradlew :app:bundleRelease
-jarsigner -verify -verbose -certs app/build/outputs/bundle/release/app-release.aab
+cd app/build/outputs/bundle/release
+jarsigner -verify app-release.aab                    # must print "jar verified."; an unsigned bundle also exits 0
 keytool -printcert -jarfile app-release.aab          # compare SHA-256 with the upload certificate in Play Console
 bundletool build-apks --bundle=app-release.aab --output=app.apks --mode=universal
 bundletool dump manifest --bundle=app-release.aab | grep -E "package=|versionCode|targetSdkVersion|debuggable"
 apksigner verify --print-certs app-release.apk       # for APKs
 ```
 
-Install from the bundle and test the release build. Upload to internal testing first, then use a
-staged production rollout with a halt condition.
+The certificate must not be `CN=Android Debug`. Install from the bundle and test the release build.
+Upload to internal testing first, then use a staged production rollout with a halt condition.
 
 ## Secrets
 

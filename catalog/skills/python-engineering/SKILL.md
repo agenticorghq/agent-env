@@ -25,6 +25,8 @@ version, and commit the lockfile.
 - FastAPI runs plain `def` endpoints in a thread pool. If all the work is blocking, `def` is the
   right choice.
 - A timeout around `to_thread` stops the waiting, not the thread. A charge may still go through.
+  Hung calls also use up the shared pool: set the SDK's own timeout, and give a slow vendor its own
+  bounded executor.
 - `asyncio.create_task` keeps only a weak reference. Hold the task in a set, or use
   `asyncio.TaskGroup`.
 - `TaskGroup` cancels siblings on the first error. For "best of three calls", catch inside each
@@ -57,7 +59,7 @@ Django: `select_related` and `prefetch_related` for loops, `F()` for counters,
   are deprecated.
 - Datetimes are aware: `datetime.now(UTC)`. `utcnow()` is deprecated and naive.
 - Money is `Decimal` built from strings, or integer minor units.
-- No mutable defaults. Pass `encoding="utf-8"` to `open`; it is only the default from 3.15.
+- Pass `encoding="utf-8"` to `open`; it is only the default from 3.15.
 - Raise specific exceptions with `raise ... from err`. Log with `logger.exception` once, where it is
   handled.
 
@@ -81,6 +83,7 @@ uv run alembic check     # if models changed; needs a database at head
 - Test against the real database engine. SQLite in place of PostgreSQL hides type, constraint and
   locking errors.
 - Turn warnings into errors for the package under test (`filterwarnings = ["error"]`) to catch
-  un-awaited coroutines.
+  un-awaited coroutines. With pytest-asyncio also set `asyncio_default_fixture_loop_scope`, or its
+  own warning stops the run.
 
 Report which checks ran and which services were faked.
