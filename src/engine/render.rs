@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::model::{
-    GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
+    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
     validate_component, validate_id, validate_recipe_value,
 };
@@ -571,7 +571,7 @@ pub fn compile_global(
         }
     } else {
         let load = |name: &str| {
-            if g.skills.iter().any(|s| s.name == name && s.policy == "private") {
+            if g.skills.iter().any(|s| s.skill.name == name && s.library) {
                 format!(
                     "use the repository's `{name}` skill if it has one, otherwise read ~/{}/SKILL.md",
                     global_library_base(name)
@@ -605,16 +605,15 @@ pub fn compile_global(
         link_dirs.push(".gemini/antigravity-cli/skills");
     }
 
-    for s in &g.skills {
+    for GlobalSkill { skill: s, library } in &g.skills {
         let safe_name = validate_id(&s.name)?;
-        let private = s.policy == "private";
-        let base = if private {
+        let base = if *library {
             global_library_base(&safe_name)
         } else {
             format!(".agents/skills/{safe_name}")
         };
         compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), true)?;
-        if private {
+        if *library {
             continue;
         }
         for dir in &link_dirs {

@@ -407,6 +407,10 @@ fn removing_a_declaration_keeps_what_the_profile_provides() {
     assert!(w.installed("alpha").contains("one"));
     assert!(w.installed("beta").contains("two"));
     w.run(&["skill", "update", "alpha", "--ref", "main", "--no-hooks"]).code(2);
+    let mut moved = catalog.clone();
+    moved["skills"]["alpha"]["git"]["revision"] = w.remote("pack", &["rev-parse", "HEAD"]).into();
+    fs::write(&overlay, moved.to_string()).unwrap();
+    w.run(&["update", "--no-hooks"]).code(2).stderr(contains("skill remove alpha --path ."));
 
     // Without the profile's catalog, removing the declarations leaves the profile's skills.
     fs::remove_file(&overlay).unwrap();
@@ -476,6 +480,12 @@ fn machine_copies_of_profile_skills_stay_out_of_discovery() {
     let instructions = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
     assert!(instructions.contains("~/.agent-env/library/skills/architecture-rules/SKILL.md"));
     w.run(&["machine", "apply", "--check", "--no-tools"]).success();
+    // v0.2.0 rejects private skills here, and has to read this lock after `machine rollback`.
+    let raw = fs::read_to_string(home.join(".agent-env/global.lock.json")).unwrap();
+    let lock: Value = serde_json::from_str(&raw).unwrap();
+    let skills = lock["recipe"]["skills"].as_array().unwrap();
+    assert!(skills.iter().all(|s| s["policy"] != "private"));
+    assert_eq!(skills.iter().filter(|s| s["library"] == true).count(), 2);
 
     // Asking for one by name brings it back.
     w.run(&["machine", "skill", "install", "architecture-rules", "--no-tools"]).success();

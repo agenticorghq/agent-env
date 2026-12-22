@@ -133,7 +133,10 @@ pub fn parse_source_request(raw: &str) -> Result<SourceRequest, ShellError> {
         None => authority,
     }
     .to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    let host = match host.strip_prefix("www.") {
+        Some(bare @ ("github.com" | "gitlab.com" | "bitbucket.org")) => bare.to_string(),
+        _ => host,
+    };
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     // GitLab uses `/-/tree/`; GitHub (and GitHub Enterprise) `/owner/repo/tree/`; Bitbucket `/src/`.
@@ -590,6 +593,7 @@ mod tests {
                 "https://bitbucket.org/t/r/src/main/skills/a",
                 req("https://bitbucket.org/t/r", Some("main/skills/a")),
             ),
+            ("https://www.my.test/a/b", req("https://www.my.test/a/b", None)),
             (
                 "https://org@dev.azure.com/org/p/_git/r",
                 req("https://dev.azure.com/org/p/_git/r", None),

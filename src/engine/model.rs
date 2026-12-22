@@ -231,13 +231,23 @@ pub struct Recipe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSkill {
+    #[serde(flatten)]
+    pub skill: Skill,
+    /// Kept in `~/.agent-env/library/`, outside automatic discovery. v0.2.0 ignores this field and
+    /// treats the skill as an ordinary one, so `machine rollback` keeps working.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub library: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobalRecipe {
     pub version: String,
     pub architecture: String,
     pub protocol: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
-    pub skills: Vec<Skill>,
+    pub skills: Vec<GlobalSkill>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<NativePlugin>,
     pub tools: Vec<[String; 2]>,
@@ -705,10 +715,13 @@ pub fn add_declared_skill(
         let same = existing.policy == declared.policy
             && existing.git.as_ref().is_some_and(|g| g.same_content(git));
         if !same {
-            return Err(ShellError::runtime(format!(
-                "External skill conflicts with profile: {}",
-                declared.name
-            )));
+            return Err(ShellError::runtime_with_help(
+                format!("External skill conflicts with profile: {}", declared.name),
+                format!(
+                    "The profile provides another version. Remove the separate declaration with `agent-env skill remove {} --path {}` to use the profile's",
+                    declared.name, declared.path
+                ),
+            ));
         }
         return Ok(());
     }
@@ -956,9 +969,14 @@ pub fn validate_global_recipe(r: &GlobalRecipe) -> Result<(), ShellError> {
         normalize_harnesses(h)?;
     }
     let mut seen_skills = BTreeSet::new();
-    for s in &r.skills {
-        // "private" here means the skill is kept in the library, outside automatic discovery.
+    for GlobalSkill { skill: s, .. } in &r.skills {
         validate_skill(s)?;
+        if s.policy == "private" {
+            return Err(ShellError::runtime(format!(
+                "Private skills cannot be installed globally: {}",
+                s.name
+            )));
+        }
         if !seen_skills.insert(s.name.as_str()) {
             return Err(ShellError::runtime("Duplicate global skill"));
         }

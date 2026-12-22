@@ -68,7 +68,7 @@ All of these take `--path <dir>` for a component and `--local` for personal, git
 - **What counts as an update.** Only a change to the skill's own files. Other commits in the same repository are ignored. If the folder moved, the skill is found again by name.
 - **What else changes.** Nothing. Installing, updating or removing one skill leaves every other locked skill as it is. `agent-env update` is the command that refreshes profile skills from the catalog.
 - **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog. Versions up to v0.2.0 cannot read these declarations and stop with "missing field `git`", so teammates need to upgrade first. The same goes for repositories outside GitHub.
-- **Skills that a profile also provides** stay at the profile's version. Declaring one of them only matters after the profile is removed.
+- **Skills that a profile also provides.** One declared from the catalog overrides the profile's loading policy (`--manual`), and `skill update` refreshes it on its own. One declared from Git must be at the profile's commit, so `skill update` skips it. If the profile later moves to another commit, `agent-env update` stops and asks you to remove the declaration.
 
 ### Private and non-GitHub repositories
 
@@ -78,7 +78,7 @@ Each request first runs without credentials. If that fails, agent-env tries agai
 
 - **HTTPS** uses your Git credential helper. For GitHub, run `gh auth setup-git`.
 - **SSH** uses your agent and `~/.ssh/config`. The host must already be in `known_hosts`, because agent-env does not prompt. A custom `core.sshCommand` that is not OpenSSH must be non-interactive by itself.
-- **Settings used** are `credential.*`, `url.*.insteadOf`, `core.sshCommand`, and the proxy, certificate and URL-scoped `extraHeader` settings under `http.*`. Hooks, aliases and everything else stay off.
+- **Settings used** are `credential.*`, `url.*.insteadOf`, `core.sshCommand`, and the proxy and CA certificate settings under `http.*`. `extraHeader`, `sslCert` and `sslKey` are used only when set for one address (`http.https://git.example.com/.sslCert`), so that they never go to other hosts. Hooks, aliases and everything else stay off.
 
 In CI, set `GITHUB_TOKEN`, or configure a credential helper or SSH key as you would for `git clone`. The login that `actions/checkout` leaves in the repository is not used.
 
