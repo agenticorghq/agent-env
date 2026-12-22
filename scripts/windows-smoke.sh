@@ -5,11 +5,13 @@ set -euo pipefail
 bin="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 temp="$(mktemp -d)"
 trap 'rm -rf "$temp"' EXIT
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 export HOME="$temp/home"
 mkdir "$HOME"
 git config --global user.name smoke
 git config --global user.email smoke@example.invalid
 git config --global core.symlinks true
+git config --global core.safecrlf false
 
 expect() {
   local want="$1" code=0
@@ -42,7 +44,8 @@ git commit -qm setup
 git -c core.autocrlf=true clone -q . "$temp/clone"
 cd "$temp/clone"
 git config core.autocrlf true
-grep -q $'\r' .agents/skills/architecture-rules/SKILL.md
+# Not grep: the one in Git Bash ignores carriage returns.
+[ "$(tr -cd '\r' < .agents/skills/architecture-rules/SKILL.md | wc -c)" -gt 0 ]
 expect 0 "$bin" apply --check
 echo edited >> .agents/skills/architecture-rules/SKILL.md
 expect 1 "$bin" apply --check
