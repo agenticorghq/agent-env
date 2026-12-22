@@ -234,14 +234,56 @@ pub struct RecipeScope {
     pub agents: Vec<Specialist>,
 }
 
+/// Where a repository with components keeps its skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillLayout {
+    /// Once at the repository root, where every agent looks whichever directory it starts in.
+    Root,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recipe {
     pub version: String,
     pub architecture: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
+    /// Absent when every scope is the root, and in locks from versions that kept a copy in each
+    /// component. Those locks keep their layout until `update`, so `apply` never moves files.
+    #[serde(rename = "skillLayout", default, skip_serializing_if = "Option::is_none")]
+    pub skill_layout: Option<SkillLayout>,
     pub scopes: Vec<RecipeScope>,
     pub plugins: Vec<NativePlugin>,
+}
+
+/// The layout for a newly resolved recipe.
+pub fn skill_layout_for(scopes: &[RecipeScope]) -> Option<SkillLayout> {
+    scopes.iter().any(|s| s.path != ".").then_some(SkillLayout::Root)
+}
+
+impl Recipe {
+    /// The scope directory that holds a skill. In the root layout this is the repository root,
+    /// unless components need different versions of the skill: then each keeps its own.
+    pub fn skill_home<'a>(&self, scope: &'a RecipeScope, skill: &Skill) -> &'a str {
+        if self.skill_layout.is_none() {
+            return &scope.path;
+        }
+        let mut others = self
+            .scopes
+            .iter()
+            .flat_map(|s| s.skills.iter().map(move |k| (s.path.as_str(), k)))
+            .filter(|(_, k)| k.name == skill.name);
+        let fits_root = match others.clone().find(|(path, _)| *path == ".") {
+            Some((_, root)) => root == skill,
+            None => others.all(|(_, k)| k == skill),
+        };
+        if fits_root { "." } else { &scope.path }
+    }
+
+    /// Repository-relative directory of an installed skill.
+    pub fn skill_base(&self, scope: &RecipeScope, skill: &Skill) -> Result<String, ShellError> {
+        skill_base(self.skill_home(scope, skill), &skill.name, &skill.policy)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -861,6 +903,7 @@ pub fn build_recipe(
         )?)
     };
     let enabled = active_harness_set(harnesses.as_deref());
+    let scopes: Vec<RecipeScope> = scopes.into_values().collect();
     let filtered_plugins: Vec<NativePlugin> = plugin_map
         .into_values()
         .filter(|p| enabled.contains(&p.agent))
@@ -874,7 +917,8 @@ pub fn build_recipe(
             catalog.architecture.clone().unwrap_or_default()
         },
         harnesses,
-        scopes: scopes.into_values().collect(),
+        skill_layout: skill_layout_for(&scopes),
+        scopes,
         plugins: filtered_plugins,
     })
 }
@@ -922,7 +966,7 @@ pub fn posix_relative(from: &str, to: &str) -> String {
     }
 }
 
-pub fn skill_base(scope_path: &str, name: &str, policy: &str) -> Result<String, ShellError> {
+fn skill_base(scope_path: &str, name: &str, policy: &str) -> Result<String, ShellError> {
     let comp = validate_component(scope_path)?;
     let safe_name = validate_id(name)?;
     let dir = if policy == "private" {
@@ -969,6 +1013,9 @@ pub fn validate_recipe_value(raw: &Value, global: bool) -> Result<(), ShellError
         let mut expected = vec!["version", "architecture", "scopes", "plugins"];
         if has_harnesses {
             expected.push("harnesses");
+        }
+        if obj.contains_key("skillLayout") {
+            expected.push("skillLayout");
         }
         let mut actual: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
         actual.sort();

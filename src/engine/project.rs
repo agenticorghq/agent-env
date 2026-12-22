@@ -9,9 +9,9 @@ use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::mcp::{McpServer, reconcile_mcp};
 use crate::engine::model::{
     DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
-    active_harness_set, add_declared_skill, build_recipe, expand, is_default_harnesses, normalize_harnesses, skill_base,
-    skill_policies, stable_key,
-    validate_component, validate_id, validate_manifest, validate_manifest_value, validate_revision,
+    active_harness_set, add_declared_skill, build_recipe, expand, is_default_harnesses,
+    normalize_harnesses, skill_layout_for, skill_policies, stable_key, validate_component,
+    validate_id, validate_manifest, validate_manifest_value, validate_revision,
     validate_source,
 };
 use crate::engine::plugins::{
@@ -398,6 +398,15 @@ pub fn resolve_recipe(
                     .filter(|p| enabled_harnesses.contains(&p.agent))
                     .collect();
 
+                let has_components = |v: &[RecipeScope]| v.iter().any(|s| s.path != ".");
+                let skill_layout = if !has_components(&scopes) {
+                    None
+                } else if has_components(&prior_recipe.scopes) {
+                    prior_recipe.skill_layout
+                } else {
+                    skill_layout_for(&scopes)
+                };
+
                 return Ok(Recipe {
                     version: prior_recipe.version,
                     architecture: if local {
@@ -408,6 +417,7 @@ pub fn resolve_recipe(
                         catalog.architecture.clone().unwrap_or_default()
                     },
                     harnesses,
+                    skill_layout,
                     scopes,
                     plugins,
                 });
@@ -846,7 +856,7 @@ pub fn shadowed_skills_in(root: &Path, recipe: &Recipe, claude_home: &Path) -> V
             let Some(theirs) = installed_skill_files(&personal) else {
                 continue;
             };
-            let Ok(base) = skill_base(&scope.path, &skill.name, &skill.policy) else {
+            let Ok(base) = recipe.skill_base(scope, skill) else {
                 continue;
             };
             if installed_skill_files(&root.join(base)).is_some_and(|ours| ours != theirs) {
