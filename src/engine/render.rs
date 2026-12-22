@@ -706,7 +706,7 @@ pub fn compile_repo(
             };
             let mut body_lines = vec![
                 format!(
-                    "You are the {} specialist. Own implementation and verification for {}.",
+                    "You are the {} specialist for {}. Own the work this role describes and verify it.",
                     agent.name, scope.path
                 ),
                 start_line,
@@ -736,7 +736,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".agents/agents/{n}/agent.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n{}---\n\n{body}\n", agent.settings.antigravity_frontmatter()),
                     false,
                     false,
                 )?;
@@ -745,7 +745,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".claude/agents/{n}.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.claude_frontmatter()),
                     false,
                     false,
                 )?;
@@ -754,7 +754,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".codex/agents/{n}.toml"),
-                    &format!("name = {n_json}\ndescription = {desc_json}\ndeveloper_instructions = {body_json}\n"),
+                    &format!("name = {n_json}\ndescription = {desc_json}\n{}developer_instructions = {body_json}\n", agent.settings.codex_toml()),
                     false,
                     false,
                 )?;

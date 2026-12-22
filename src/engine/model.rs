@@ -5,6 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::persona::PersonaSettings;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{sha256_hex, validate_relative};
 
@@ -113,6 +114,8 @@ pub struct SpecialistSpec {
     pub description: String,
     pub skills: Vec<String>,
     pub body: String,
+    #[serde(flatten)]
+    pub settings: PersonaSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +124,8 @@ pub struct Specialist {
     pub description: String,
     pub skills: Vec<String>,
     pub body: String,
+    #[serde(flatten)]
+    pub settings: PersonaSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,6 +704,7 @@ pub fn build_recipe(
                     description: spec.description.clone(),
                     skills: spec.skills.clone(),
                     body: spec.body.clone(),
+                    settings: spec.settings.clone(),
                 }
             })
             .collect();
@@ -947,6 +953,7 @@ pub fn validate_repo_recipe(r: &Recipe) -> Result<(), ShellError> {
             validate_id(&a.name)?;
             assert_single_line_safe(&a.description, "specialist description")?;
             assert_no_control_chars(&a.body, "specialist body")?;
+            a.settings.validate(&format!("specialist {}", a.name))?;
             for dep in &a.skills {
                 validate_id(dep)?;
                 if !scope.skills.iter().any(|s| s.name == *dep) {

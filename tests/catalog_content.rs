@@ -1,0 +1,138 @@
+//! Checks on the built-in catalog itself: skill files, stack profiles and persona settings.
+
+use std::collections::BTreeMap;
+
+use regex::Regex;
+use serde_json::json;
+use tempfile::TempDir;
+
+use agent_env::engine::catalog::{load_catalog, upsert_specialist};
+use agent_env::engine::model::{
+    Manifest, built_in_catalog, build_recipe, parse_frontmatter, validate_recipe_value,
+};
+use agent_env::engine::render::{compile_repo, empty_lock};
+use agent_env::engine::sources::Sources;
+
+fn manifest(profile: &str) -> Manifest {
+    let mut m = Manifest::empty();
+    m.components
+        .insert(".".to_string(), vec![profile.to_string()]);
+    m
+}
+
+#[test]
+fn bundled_skills_are_valid_and_not_stubs() {
+    let catalog = built_in_catalog();
+    let sibling = Regex::new(r"`([a-z0-9]+(?:-[a-z0-9]+)*-engineering)`").unwrap();
+    for (name, skill) in &catalog.skills {
+        let Some(files) = &skill.files else { continue };
+        let fm = parse_frontmatter(&files["SKILL.md"]).unwrap_or_else(|| panic!("{name}: frontmatter"));
+        let meta: BTreeMap<String, String> = serde_yaml::from_str(&fm.header)
+            .unwrap_or_else(|e| panic!("{name}: frontmatter is not valid YAML: {e}"));
+        assert_eq!(meta["name"], *name);
+        let description = &meta["description"];
+        assert!(
+            (1..=1024).contains(&description.chars().count()),
+            "{name}: description length"
+        );
+        let words = fm.body.split_whitespace().count();
+        assert!(words >= 60, "{name}: only {words} words, too thin to be useful");
+        for cap in sibling.captures_iter(&fm.body) {
+            assert!(
+                catalog.skills.contains_key(&cap[1]),
+                "{name} points to missing skill {}",
+                &cap[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn every_profile_builds_a_valid_recipe() {
+    let catalog = built_in_catalog();
+    for stack in ["python", "node", "go", "java"] {
+        let profile = &catalog.profiles[stack];
+        assert_eq!(profile.agents, [format!("{stack}-developer")]);
+    }
+    for name in catalog.profiles.keys() {
+        let recipe = build_recipe(&catalog, &manifest(name), false)
+            .unwrap_or_else(|e| panic!("profile {name}: {e}"));
+        validate_recipe_value(&serde_json::to_value(&recipe).unwrap(), false)
+            .unwrap_or_else(|e| panic!("profile {name}: {e}"));
+    }
+}
+
+#[test]
+fn persona_settings_reach_native_files_and_leave_other_personas_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let base = built_in_catalog();
+    upsert_specialist(
+        &home,
+        &base,
+        "go-developer",
+        &json!({
+            "model": {"claude": "sonnet", "codex": "gpt-x", "antigravity": "pro"},
+            "tools": {"claude": ["Read", "Bash(go test *)"], "antigravity": ["read_file"]}
+        }),
+    )
+    .unwrap();
+    // A second patch must keep what it does not mention, and `null` must clear a built-in value.
+    upsert_specialist(&home, &base, "go-developer", &json!({"body": "Custom."})).unwrap();
+    upsert_specialist(
+        &home,
+        &base,
+        "api-security-reviewer",
+        &json!({"disallowedTools": {"claude": null}}),
+    )
+    .unwrap();
+
+    let catalog = load_catalog(&home, &base).unwrap();
+    let recipe = build_recipe(&catalog, &manifest("go"), false).unwrap();
+    // The lock stores the recipe as JSON, so settings must survive a round trip.
+    let raw = serde_json::to_value(&recipe).unwrap();
+    validate_recipe_value(&raw, false).unwrap();
+    let recipe = serde_json::from_value(raw).unwrap();
+    let wanted = compile_repo(
+        &repo,
+        &recipe,
+        &empty_lock(),
+        &mut Sources::default(),
+        false,
+        None,
+    )
+    .unwrap();
+    let text = |path: &str| {
+        let entry = &wanted[path].value;
+        String::from_utf8(agent_env::engine::render::snap_content_bytes(entry).unwrap()).unwrap()
+    };
+
+    let claude = text(".claude/agents/go-developer.md");
+    let header: serde_json::Value =
+        serde_yaml::from_str(&parse_frontmatter(&claude).unwrap().header).unwrap();
+    assert_eq!(header["model"], "sonnet");
+    assert_eq!(header["tools"], json!(["Read", "Bash(go test *)"]));
+    assert!(claude.contains("Custom."));
+
+    let antigravity = text(".agents/agents/go-developer/agent.md");
+    let header: serde_json::Value =
+        serde_yaml::from_str(&parse_frontmatter(&antigravity).unwrap().header).unwrap();
+    assert_eq!(header["model"], "pro");
+    assert_eq!(header["tools"], json!(["read_file"]));
+
+    let codex: toml_edit::DocumentMut = text(".codex/agents/go-developer.toml").parse().unwrap();
+    assert_eq!(codex["model"].as_str(), Some("gpt-x"));
+    assert!(codex.get("tools").is_none());
+
+    let reviewer = text(".claude/agents/architecture-reviewer.md");
+    assert!(reviewer.contains("disallowedTools: [\"Edit\",\"Write\",\"NotebookEdit\"]\n"));
+    assert!(!text(".claude/agents/api-security-reviewer.md").contains("disallowedTools"));
+
+    // A persona without settings serializes exactly as before, so existing locks stay valid.
+    let plain = serde_json::to_value(&catalog.specialists["database-engineer"]).unwrap();
+    let keys: Vec<&String> = plain.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["description", "skills", "body"]);
+}
