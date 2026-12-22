@@ -1363,6 +1363,124 @@ fn a_folder_or_link_of_the_users_can_stand_where_an_update_has_a_folder() {
 }
 
 #[test]
+fn every_kind_of_skill_treats_links_and_folders_inside_it_the_same_way() {
+    // Each kind lives in a different folder.
+    for kind in ["public", "private", "local"] {
+        let up = Upstream::new();
+        git(up.dir.path(), &["mv", "skills/ext/refs", "skills/ext/other"]);
+        write(up.dir.path(), "skills/ext/refs", "A file\n");
+        let with_file = up.release("One.");
+        fs::remove_file(up.dir.path().join("skills/ext/refs")).unwrap();
+        write(up.dir.path(), "skills/ext/refs/a.md", "Text\n");
+        let with_folder = up.release("Two.");
+        let cat = offline_catalog();
+
+        let put = |root: &Path, revision: &str, keep: Option<&[&str]>, overwrite: Option<&[&str]>| {
+            let mut wanted = read_project(root)?;
+            let manifest = if kind == "local" { &mut wanted.local } else { &mut wanted.shared };
+            manifest.skills[0].git.revision = revision.to_string();
+            if kind == "private" {
+                manifest.skills[0].policy = "private".to_string();
+            }
+            let options = ApplyProjectOptions {
+                shared: Some(wanted.shared),
+                local: Some(wanted.local),
+                resolution: flags(root, keep, overwrite).resolution,
+                ..Default::default()
+            };
+            apply_project(root, &cat, options, &mut up.sources())
+        };
+        let start = || {
+            let tmp = repo();
+            let root = tmp.path();
+            install_external_skill(
+                root,
+                &cat,
+                InstallExternalSkillArgs {
+                    repo: "example/skills",
+                    skill: "ext",
+                    source_path: "skills/ext",
+                    revision: Some(&with_file),
+                    path: ".",
+                    manual: false,
+                    local: kind == "local",
+                    no_hooks: true,
+                },
+                &mut up.sources(),
+            )
+            .unwrap();
+            put(root, &with_file, None, None).unwrap();
+            let base = match kind {
+                "public" => ".agents/skills/ext".to_string(),
+                "private" => ".agents/library/ext".to_string(),
+                _ => {
+                    let folder = fs::read_dir(root.join(".agents/.local/skills")).unwrap().next().unwrap();
+                    let folder = folder.unwrap().file_name().into_string().unwrap();
+                    format!(".agents/.local/skills/{folder}/agent-env-local-ext")
+                }
+            };
+            write(root, "docs/a.md", "Docs\n");
+            assert_eq!(read(root, &format!("{base}/refs")), "A file\n", "{kind}");
+            (tmp, base)
+        };
+        let all: Option<&[&str]> = Some(&[]);
+
+        for keep in [true, false] {
+            let (tmp, base) = start();
+            let root = tmp.path();
+            let refs = format!("{base}/refs");
+            let target = "../".repeat(base.split('/').count()) + "docs";
+            fs::remove_file(root.join(&refs)).unwrap();
+            symlink(&target, root.join(&refs)).unwrap();
+            let err = put(root, &with_folder, None, None).err().unwrap();
+            assert!(err.to_string().contains(&format!("{refs} (edited)")), "{kind}: {err}");
+            put(root, &with_folder, all.filter(|_| keep), all.filter(|_| !keep)).unwrap();
+            if keep {
+                assert_eq!(fs::read_link(root.join(&refs)).unwrap(), Path::new(&target), "{kind}");
+                put(root, &with_folder, None, Some(&[&refs])).unwrap();
+            }
+            assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n", "{kind}");
+            assert_eq!(read(root, "docs/a.md"), "Docs\n", "{kind}");
+            assert_clean(root, &cat);
+
+            // The user's own folder in place of the file is reported and saved as well.
+            let (tmp, base) = start();
+            let root = tmp.path();
+            let (refs, mine) = (format!("{base}/refs"), format!("{base}/refs/mine.md"));
+            fs::remove_file(root.join(&refs)).unwrap();
+            write(root, &mine, "Mine\n");
+            let err = put(root, &with_folder, None, None).err().unwrap();
+            assert!(err.to_string().contains(&format!("{mine} (extra)")), "{kind}: {err}");
+            put(root, &with_folder, all.filter(|_| keep), all.filter(|_| !keep)).unwrap();
+            assert_eq!(root.join(&mine).exists(), keep, "{kind}");
+            if !keep {
+                assert_eq!(fs::read_to_string(saved_copy(root, &mine)).unwrap(), "Mine\n");
+            }
+            assert_clean(root, &cat);
+        }
+
+        // A link at the skill's folder or above it is refused, whatever was chosen.
+        let depth = start().1.split('/').count();
+        for level in 1..=depth {
+            let (tmp, base) = start();
+            let root = tmp.path();
+            let linked = base.split('/').take(level).collect::<Vec<_>>().join("/");
+            let outside = TempDir::new().unwrap();
+            let moved = outside.path().join("moved");
+            fs::rename(root.join(&linked), &moved).unwrap();
+            symlink(&moved, root.join(&linked)).unwrap();
+            let inside = base[linked.len()..].trim_start_matches('/').to_string();
+            for (keep, overwrite) in [(None, None), (all, None), (None, all)] {
+                let err = put(root, &with_folder, keep, overwrite).err().unwrap();
+                assert!(err.to_string().contains("Unsafe"), "{kind}: {linked}: {err}");
+                assert_eq!(read(&moved.join(&inside), "refs"), "A file\n");
+                assert!(fs::symlink_metadata(root.join(&linked)).unwrap().is_symlink(), "{kind}: {linked}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rolled_back_change_keeps_its_advice() {
     let tmp = repo();
     write(tmp.path(), ".claude", "Mine\n");

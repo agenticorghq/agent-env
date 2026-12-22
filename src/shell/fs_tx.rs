@@ -18,6 +18,11 @@ static PRUNABLE_MANAGED_DIR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*(?:\.agents/(?:skills|library|agents|plugins|\.local)|\.claude/(?:skills|agents)|\.codex/agents|\.gemini/(?:config/skills|config/plugins|antigravity-cli/skills))/.+$").unwrap()
 });
 
+/// A path strictly inside a skill's own folder.
+static INSIDE_SKILL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|/)(?:\.agents/(?:skills|library)|\.claude/skills|\.agents/\.local/skills/[^/]+)/[^/]+/.").unwrap()
+});
+
 type CleanupEntry = (u64, Box<dyn FnOnce() + Send>);
 
 static CLEANUPS: LazyLock<Mutex<Vec<CleanupEntry>>> =
@@ -240,21 +245,14 @@ pub fn snap_text(s: &Snapshot) -> Result<String, ShellError> {
 /// Whether a parent of this path is a regular file, so that nothing can exist at the path.
 pub fn below_file(root: &Path, rel: &str) -> Result<bool, ShellError> {
     validate_relative(rel, false)?;
-    let mut cur = root.to_path_buf();
-    // Links count only inside a skill, where one can stand in for a file. Any other link in a
-    // managed path is unsafe, which is for `safe_path` to report.
-    let (mut is_agent_dir, mut skill_depth) = (false, None);
-    for part in Path::new(rel).parent().into_iter().flat_map(Path::iter) {
-        cur.push(part);
-        skill_depth = match skill_depth {
-            None if is_agent_dir && part == "skills" => Some(0),
-            depth => depth.map(|d| d + 1),
-        };
-        is_agent_dir = part == ".agents" || part == ".claude";
-        match lstat(&cur)? {
+    for (end, _) in rel.match_indices('/') {
+        let parent = &rel[..end];
+        match lstat(&root.join(parent))? {
             Some(st) if st.is_file() => return Ok(true),
             Some(st) if st.is_dir() => {}
-            Some(st) if st.file_type().is_symlink() => return Ok(skill_depth.is_some_and(|d| d > 1)),
+            // Links count only inside a skill, where one can stand in for a file. Any other link in
+            // a managed path is unsafe, which is for `safe_path` to report.
+            Some(st) if st.file_type().is_symlink() => return Ok(INSIDE_SKILL_RE.is_match(parent)),
             _ => return Ok(false),
         }
     }

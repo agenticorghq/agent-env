@@ -28,7 +28,7 @@ pub const END_MARKER: &str = "<!-- agent-env:end -->";
 
 static HEX64_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static SHARED_SKILL_BASE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*?\.agents/(?:skills|library)/[^/]+)/SKILL\.md$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(.*?\.agents/(?:skills|library|\.local/skills/[^/]+)/[^/]+)/SKILL\.md$").unwrap());
 static FM_NAME_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^name:.*$").unwrap());
 
 #[derive(Debug, Clone)]
