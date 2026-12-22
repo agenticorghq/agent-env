@@ -85,3 +85,26 @@ jobs:
         env:
           OUTCOME: ${{ steps.drift.outcome }}
         run: test "$OUTCOME" = failure
+      - name: Skip plugin receipts, but never file drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          stub="$RUNNER_TEMP/stub"
+          mkdir "$stub"
+          printf '#!/bin/sh\n[ "$1" = version ] || { cat "$REPORT"; exit 1; }\n' > "$stub/release"
+          shasum -a 256 "$stub/release" > "$stub/release.sha256"
+          cat > "$stub/curl" <<'EOF'
+          #!/bin/sh
+          while [ "$1" != -o ]; do shift; done
+          case "$2" in *.sha256) cp "$STUB/release.sha256" "$2" ;; *) cp "$STUB/release" "$2" ;; esac
+          EOF
+          chmod +x "$stub/curl"
+          export STUB="$stub" REPORT="$stub/report" PATH="$stub:$PATH"
+          echo '[native receipt/config pending] project:demo missing or unverified' > "$REPORT"
+          bash scripts/action-check.sh
+          for i in $(seq 1500); do echo "[missing] .agents/skills/demo/file-$i.md"; done >> "$REPORT"
+          for _ in 1 2 3 4 5; do
+            code=0
+            bash scripts/action-check.sh > /dev/null || code=$?
+            test "$code" -eq 1
+          done

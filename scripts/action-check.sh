@@ -55,9 +55,10 @@ code=0
 cat "$tmp/result"
 # Native plugins are verified against receipts that stay on each person's machine, so a fresh
 # checkout always reports them as pending. Only file drift is meaningful here.
-pending='[native receipt/config pending] '
-if [ "$code" -eq 1 ] && grep -qF "$pending" "$tmp/result" &&
-  ! grep '^\[' "$tmp/result" | grep -vqF "$pending"; then
+if [ "$code" -eq 1 ] && awk '
+  index($0, "[native receipt/config pending] ") == 1 { plugins++; next }
+  /^\[/ { files++ }
+  END { exit !(plugins && !files) }' "$tmp/result"; then
   echo "::notice title=AgentEnv::Agent files match. Native plugins cannot be verified on a CI runner and were skipped."
   code=0
 fi
