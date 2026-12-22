@@ -200,10 +200,10 @@ agent-env catalog remove <profile|persona|specialist|skill|plugin|machine-skill|
 
 ### Shared team catalogs
 
-Profiles in `~/.agent-env/catalog.json` exist only on your machine. A teammate can apply a repository that uses them, but not update it. To share them, put the catalog in a Git repository and pin it:
+Profiles in `~/.agent-env/catalog.json` exist only on your machine. A teammate can apply a repository that uses them, but `update` fails for them, or puts the built-in version back if you had changed one. To share them, put the catalog in a Git repository and pin it:
 
 ```sh
-agent-env catalog show --json > catalog.json     # In the catalog repository; commit and push it
+agent-env catalog show --json > catalog.json     # Start from your own; commit and push it
 agent-env catalog use acme/agent-catalog         # In each project; then commit .agents/
 agent-env catalog update                         # Later: move to the newest version
 ```
@@ -224,17 +224,17 @@ The file has the same format as `~/.agent-env/catalog.json`, with one addition: 
 
 - **What is saved.** The pin is in `.agents/env.json`, and the catalog itself in `.agents/catalog.json`. Changes show up in pull requests, and listing, installing and updating need no access to the catalog's repository. Skills that come from Git, including those in folders, still do when they are first installed.
 - **What changes when.** `agent-env update` keeps the pin. `catalog use` and `catalog update` also refresh every installed profile, and stop without changing anything if the new version lacks one of them.
-- **Your personal catalog** is not used for shared declarations in such a repository, so nobody can commit something that teammates cannot reproduce. It still works for `--local` skills.
+- **Your personal catalog** is not used for shared declarations in such a repository, so nobody can commit something that teammates cannot reproduce. It still works for `--local` skills, which `skill list` marks as `personal (--local)`.
 - **Machine setup is out of reach.** A `global` section in a shared catalog is ignored.
 - **Do not edit `.agents/catalog.json`.** An edited copy is never used. Change the source, then run `catalog update`.
 - **Dropping it.** `catalog unuse` keeps installed profiles as they are locked, but they can no longer be updated.
 
 ### Monorepos
 
-`--path` installs a profile or skill for one component. Its instructions go to that component, and its skills to `.agents/skills/` (and `.claude/skills/`) at the repository root. Claude Code, Codex and Antigravity all search from the folder they start in up to the root, so they find these skills from the root and from any component. The component's `AGENTS.md` names the ones that are meant for it.
+`--path` installs a profile or skill for one component. Its instructions go to that component, and its skills to `.agents/skills/` (and `.claude/skills/`) at the repository root. Claude Code, Codex and the Antigravity CLI search from the folder they start in up to the root, so they find these skills from the root and from any component. In Cursor, Copilot and the Antigravity IDE, open the repository root: whether they look above an opened subfolder is not confirmed. The component's `AGENTS.md` names the ones that are meant for it.
 
 - **Different versions.** If components need different versions of a skill, each keeps its own copy in its folder until they match again. A version installed for the root stays at the root.
-- **Existing monorepos** keep one copy per component until you run `agent-env update`, which moves them. `apply` never does.
+- **Existing monorepos** keep one copy per component until you refresh them with `agent-env update`, `catalog use` or `catalog update`. `apply` never moves skills.
 - **Upgrade everyone first.** AgentEnv v0.2.0 and older refuse a repository that has moved its skills or pins a shared catalog.
 
 ### Persona model and tools

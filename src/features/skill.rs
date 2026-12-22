@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
+
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::engine::model::validate_id;
+use crate::engine::model::{Catalog, Skill, validate_id};
 use crate::engine::project::remove_external_skill;
 use crate::engine::skills::{
     InstallSkillArgs, Retarget, SkillFilter, SkillRequest, SkillStatus, UpdateState, install_skill,
@@ -354,22 +356,34 @@ pub fn print_moves(ctx: &mut ExecutionContext, rows: &[SkillStatus]) -> Result<(
     Ok(())
 }
 
+/// Catalog skills, plus those that only `--local` can install in a repository with a shared catalog.
+fn installable_skills(catalog: &Catalog) -> BTreeMap<&String, &Skill> {
+    let mut all: BTreeMap<_, _> = catalog.for_scope(true).skills.iter().collect();
+    all.extend(&catalog.skills);
+    all
+}
+
+fn skill_source(catalog: &Catalog, name: &str) -> &'static str {
+    if !catalog.skills.contains_key(name) {
+        "personal (--local)"
+    } else if catalog.overlay.custom_skills.contains(name) {
+        custom_label(catalog)
+    } else if catalog.overlay.overridden_skills.contains(name) {
+        "overridden"
+    } else {
+        "built-in"
+    }
+}
+
 pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError> {
     match &args.command {
         SkillCmd::List => {
             let catalog = load_listing_catalog()?;
             refresh_completion_caches(&catalog);
-            let entries: Vec<SkillListEntry> = catalog
-                .skills
-                .iter()
+            let entries: Vec<SkillListEntry> = installable_skills(&catalog)
+                .into_iter()
                 .map(|(name, spec)| {
-                    let source = if catalog.overlay.custom_skills.contains(name) {
-                        custom_label(&catalog)
-                    } else if catalog.overlay.overridden_skills.contains(name) {
-                        "overridden"
-                    } else {
-                        "built-in"
-                    };
+                    let source = skill_source(&catalog, name);
                     SkillListEntry {
                         name: name.clone(),
                         policy: spec.policy.clone(),
@@ -392,17 +406,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
         SkillCmd::Show { name } => {
             let id_name = validate_id(name)?;
             let catalog = load_listing_catalog()?;
-            let spec = catalog
-                .skills
-                .get(&id_name)
+            let spec = installable_skills(&catalog)
+                .remove(&id_name)
                 .ok_or_else(|| ShellError::runtime(format!("Unknown skill: {id_name}")))?;
-            let source_label = if catalog.overlay.custom_skills.contains(&id_name) {
-                custom_label(&catalog)
-            } else if catalog.overlay.overridden_skills.contains(&id_name) {
-                "overridden"
-            } else {
-                "built-in"
-            };
+            let source_label = skill_source(&catalog, &id_name);
             let data = if let Some(ref g) = spec.git {
                 json!({
                     "name": id_name,

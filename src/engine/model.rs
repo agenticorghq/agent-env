@@ -252,11 +252,22 @@ pub struct RecipeScope {
     pub agents: Vec<Specialist>,
 }
 
+impl Skill {
+    /// Both install the same files, whatever branch or tag each one follows.
+    fn same_files(&self, other: &Self) -> bool {
+        let same_source = match (&self.git, &other.git) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (a, b) => a == b,
+        };
+        same_source && self.files == other.files && self.policy == other.policy
+    }
+}
+
 /// Where a repository with components keeps its skills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillLayout {
-    /// Once at the repository root, where every agent looks whichever directory it starts in.
+    /// Once at the repository root, where agents started there or in a component look.
     Root,
 }
 
@@ -267,7 +278,7 @@ pub struct Recipe {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
     /// Absent when every scope is the root, and in locks from versions that kept a copy in each
-    /// component. Those locks keep their layout until `update`, so `apply` never moves files.
+    /// component. Those locks keep their layout until their profiles are refreshed.
     #[serde(rename = "skillLayout", default, skip_serializing_if = "Option::is_none")]
     pub skill_layout: Option<SkillLayout>,
     pub scopes: Vec<RecipeScope>,
@@ -281,19 +292,21 @@ pub fn skill_layout_for(scopes: &[RecipeScope]) -> Option<SkillLayout> {
 
 impl Recipe {
     /// The scope directory that holds a skill. In the root layout this is the repository root,
-    /// unless components need different versions of the skill: then each keeps its own.
+    /// unless components need different content there: then each keeps its own.
     pub fn skill_home<'a>(&self, scope: &'a RecipeScope, skill: &Skill) -> &'a str {
         if self.skill_layout.is_none() {
             return &scope.path;
         }
-        let mut others = self
+        let mut same_place = self
             .scopes
             .iter()
             .flat_map(|s| s.skills.iter().map(move |k| (s.path.as_str(), k)))
-            .filter(|(_, k)| k.name == skill.name);
-        let fits_root = match others.clone().find(|(path, _)| *path == ".") {
-            Some((_, root)) => root == skill,
-            None => others.all(|(_, k)| k == skill),
+            .filter(|(_, k)| {
+                k.name == skill.name && (k.policy == "private") == (skill.policy == "private")
+            });
+        let fits_root = match same_place.clone().find(|(path, _)| *path == ".") {
+            Some((_, root)) => root.same_files(skill),
+            None => same_place.all(|(_, k)| k.same_files(skill)),
         };
         if fits_root { "." } else { &scope.path }
     }

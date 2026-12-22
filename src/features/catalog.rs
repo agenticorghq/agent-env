@@ -229,7 +229,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &CatalogArgs) -> Result<(), CliErro
         CatalogCmd::Show { shared: false } => {
             let overlay = read_catalog_overlay(&global_root()?)?;
             if ctx.json {
-                let val = overlay.unwrap_or_else(|| json!({}));
+                let val = overlay.unwrap_or_else(|| json!({ "schema": 1 }));
                 ctx.write_json(&val)?;
                 return Ok(());
             }

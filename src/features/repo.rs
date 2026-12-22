@@ -6,7 +6,7 @@ use crate::engine::project::{
     ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, inspect_project,
     read_project, set_project_harnesses, shadow_warning, shadowed_skills,
 };
-use crate::engine::shared_catalog::{describe, explain_missing};
+use crate::engine::shared_catalog::describe;
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{load_repo_catalog, load_saved_repo_catalog, print_apply_output, require_git_root};
@@ -142,8 +142,7 @@ pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), C
             ..Default::default()
         },
         &mut sources,
-    )
-    .map_err(|e| explain_missing(&catalog, e))?;
+    )?;
     print_apply_output(ctx, &out)?;
     let declared = read_project(&root)?;
     let mut skills = declared.shared.skills.iter().chain(&declared.local.skills);

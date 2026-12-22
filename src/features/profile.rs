@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
@@ -5,9 +7,8 @@ use serde_json::{Map, Value, json};
 
 use crate::engine::catalog::{build_creation_prompt, upsert_profile};
 use crate::engine::global::global_root;
-use crate::engine::model::{built_in_catalog, expand, parse_harness_list, validate_id};
+use crate::engine::model::{Catalog, built_in_catalog, expand, parse_harness_list, validate_id};
 use crate::engine::project::{install_project_profile, remove_project_profile};
-use crate::engine::shared_catalog::explain_missing;
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
@@ -149,6 +150,27 @@ impl ToTableRow for ProfileListEntry {
     }
 }
 
+/// Entries behind a profile that only this user's catalog defines or changes.
+fn personal_entries(catalog: &Catalog, profile: &str) -> Result<Vec<String>, ShellError> {
+    if catalog.shared.is_some() {
+        return Ok(Vec::new());
+    }
+    let used = expand(catalog, &[profile.to_string()])?;
+    let meta = &catalog.overlay;
+    let found: BTreeSet<String> = [
+        (&used.profiles, &meta.custom_profiles, &meta.extended_profiles),
+        (&used.skills, &meta.custom_skills, &meta.overridden_skills),
+        (&used.agents, &meta.custom_specialists, &meta.extended_specialists),
+        (&used.plugins, &meta.custom_plugins, &meta.overridden_plugins),
+    ]
+    .into_iter()
+    .flat_map(|(names, custom, changed)| {
+        names.iter().filter(|n| custom.contains(*n) || changed.contains(*n)).cloned()
+    })
+    .collect();
+    Ok(found.into_iter().collect())
+}
+
 pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliError> {
     match &args.command {
         ProfileCmd::List => {
@@ -270,18 +292,13 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 *no_hooks,
                 parsed_h.as_deref(),
                 &mut sources,
-            )
-            .map_err(|e| explain_missing(&catalog, e))?;
+            )?;
             print_apply_output(ctx, &out)?;
-            let personal = |n: &String| {
-                catalog.overlay.custom_profiles.contains(n)
-                    || catalog.overlay.extended_profiles.contains(n)
-            };
-            if catalog.shared.is_none()
-                && expand(&catalog, std::slice::from_ref(profile))?.profiles.iter().any(personal)
-            {
+            let personal = personal_entries(&catalog, profile)?;
+            if !personal.is_empty() {
                 ctx.note(&format!(
-                    "{profile} uses your personal catalog. Teammates can apply this repository, but not update it. To share the catalog, put it in a Git repository and run `agent-env catalog use <owner/repo>`."
+                    "{profile} uses entries from your personal catalog: {}. When a teammate runs `agent-env update`, it fails or puts the built-in version back. To share your catalog, put it in a Git repository and run `agent-env catalog use <owner/repo>`.",
+                    personal.join(", ")
                 ));
             }
             Ok(())

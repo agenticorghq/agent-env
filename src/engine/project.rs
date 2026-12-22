@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::mcp::{McpServer, reconcile_mcp};
 use crate::engine::model::{
-    DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
+    DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe,
+    RecipeScope, SkillLayout,
     active_harness_set, add_declared_skill, build_recipe, expand, is_default_harnesses,
     normalize_harnesses, skill_layout_for, skill_policies, stable_key, validate_component,
     validate_id, validate_manifest, validate_manifest_value, validate_revision,
@@ -22,7 +23,9 @@ use crate::engine::plugins::{
 use crate::engine::render::{
     DriftEntry, Lock, compile_repo, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
 };
-use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
+use crate::engine::shared_catalog::{
+    SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
+};
 use crate::engine::sources::{Sources, head, repo_git};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
@@ -399,15 +402,7 @@ pub fn resolve_recipe(
                     .filter(|p| enabled_harnesses.contains(&p.agent))
                     .collect();
 
-                let has_components = |v: &[RecipeScope]| v.iter().any(|s| s.path != ".");
-                let skill_layout = if !has_components(&scopes) {
-                    None
-                } else if has_components(&prior_recipe.scopes) {
-                    prior_recipe.skill_layout
-                } else {
-                    skill_layout_for(&scopes)
-                };
-
+                let skill_layout = kept_layout(&prior_recipe, &scopes);
                 return Ok(Recipe {
                     version: prior_recipe.version,
                     architecture: if local {
@@ -424,7 +419,40 @@ pub fn resolve_recipe(
                 });
             }
 
-    build_recipe(catalog, m, local)
+    let mut recipe = build_recipe(catalog, m, local)?;
+    if !update && let Some(rec_val) = &lock.recipe {
+        let prior: Recipe = serde_json::from_value(rec_val.clone())
+            .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}")))?;
+        recipe.skill_layout = kept_layout(&prior, &recipe.scopes);
+    }
+    Ok(recipe)
+}
+
+/// Only a refresh changes where an existing monorepo keeps its skills.
+fn kept_layout(prior: &Recipe, scopes: &[RecipeScope]) -> Option<SkillLayout> {
+    if skill_layout_for(&prior.scopes).is_some() && skill_layout_for(scopes).is_some() {
+        prior.skill_layout
+    } else {
+        skill_layout_for(scopes)
+    }
+}
+
+/// The recipe to report on without changing anything. When the pinned catalog is not available, the
+/// declarations cannot be resolved, so this is what was last applied.
+fn resolve_for_report(
+    catalog: &Catalog,
+    m: &Manifest,
+    lock: &Lock,
+    local: bool,
+) -> Result<Recipe, ShellError> {
+    if m.catalog.is_some() && catalog.shared.is_none() {
+        return match &lock.recipe {
+            Some(rec_val) => serde_json::from_value(rec_val.clone())
+                .map_err(|e| ShellError::runtime(format!("Invalid locked recipe: {e}"))),
+            None => build_recipe(catalog, &Manifest::empty(), local),
+        };
+    }
+    resolve_recipe(catalog.for_scope(local), m, lock, local, false, None)
 }
 
 pub fn validate_paths(root: &Path, manifest: &Manifest) -> Result<(), ShellError> {
@@ -525,8 +553,8 @@ pub fn check_project(
     }
     validate_paths(root, &cur.shared)?;
     validate_paths(root, &cur.local)?;
-    let sr = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let lr = resolve_recipe(catalog.for_scope(true), &cur.local, &cur.local_lock, true, false, None)?;
+    let sr = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    let lr = resolve_for_report(catalog, &cur.local, &cur.local_lock, true)?;
     if validate_only {
         return Ok(CheckResult {
             root: root.to_string_lossy().into_owned(),
@@ -619,7 +647,8 @@ pub fn apply_project(
         false,
         options.update,
         Some(&current.shared),
-    )?;
+    )
+    .map_err(|e| explain_missing(catalog, e))?;
     let mut lr = resolve_recipe(
         catalog.for_scope(true),
         &local,
@@ -627,7 +656,8 @@ pub fn apply_project(
         true,
         options.update,
         Some(&current.local),
-    )?;
+    )
+    .map_err(explain_missing_local)?;
     refresh_catalog_skills(catalog, &mut sr, &options.refresh_shared)?;
     refresh_catalog_skills(catalog.for_scope(true), &mut lr, &options.refresh_local)?;
     preflight_plugins(root, &sr.plugins, &lr.plugins)?;
@@ -859,6 +889,7 @@ pub fn shadowed_skills_in(root: &Path, recipe: &Recipe, claude_home: &Path) -> V
         return Vec::new();
     }
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for scope in &recipe.scopes {
         for skill in scope.skills.iter().filter(|s| s.policy != "private") {
             let personal = claude_home.join("skills").join(&skill.name);
@@ -868,6 +899,10 @@ pub fn shadowed_skills_in(root: &Path, recipe: &Recipe, claude_home: &Path) -> V
             let Ok(base) = recipe.skill_base(scope, skill) else {
                 continue;
             };
+            // Components share the copy at the root.
+            if !seen.insert(base.clone()) {
+                continue;
+            }
             if installed_skill_files(&root.join(base)).is_some_and(|ours| ours != theirs) {
                 out.push(ShadowedSkill {
                     name: skill.name.clone(),
@@ -892,7 +927,7 @@ pub fn shadowed_skills(root: &Path, catalog: &Catalog) -> Result<Vec<ShadowedSki
         return Ok(Vec::new());
     };
     let cur = read_project(root)?;
-    let recipe = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
+    let recipe = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
     Ok(shadowed_skills_in(root, &recipe, &home))
 }
 
@@ -987,7 +1022,7 @@ pub fn install_project_profile(
     let mut manifest = cur.shared.clone();
     let target = validate_component(raw_path)?;
     let profile_name = validate_id(raw_profile)?;
-    expand(catalog, std::slice::from_ref(&profile_name))?;
+    expand(catalog, std::slice::from_ref(&profile_name)).map_err(|e| explain_missing(catalog, e))?;
     let entry = manifest.components.entry(target).or_default();
     if !entry.contains(&profile_name) {
         entry.push(profile_name);
@@ -1507,8 +1542,8 @@ pub fn inspect_project(
     live: bool,
 ) -> Result<ProjectInspection, ShellError> {
     let cur = read_project(root)?;
-    let s = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let l = resolve_recipe(catalog.for_scope(true), &cur.local, &cur.local_lock, true, false, None)?;
+    let s = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    let l = resolve_for_report(catalog, &cur.local, &cur.local_lock, true)?;
 
     let mut managed = cur.shared_lock.files.clone();
     managed.extend(cur.local_lock.files.clone());

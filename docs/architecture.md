@@ -28,11 +28,11 @@ An absent `harnesses` field means Claude Code, Codex and Antigravity. That set i
 
 ## Shared catalogs
 
-A manifest can pin a catalog repository to a commit. Its `catalog.json` is saved as the managed file `.agents/catalog.json`, together with the pin it came from. The saved copy is used only when its hash matches the lock and its pin matches the manifest; otherwise a command that changes the repository fetches it again, and a read-only one reports drift. Shared declarations then resolve against the built-in and shared catalogs only, so the result does not depend on who runs the command. Ignored local declarations also see the personal catalog.
+A manifest can pin a catalog repository to a commit. Its `catalog.json` is saved as the managed file `.agents/catalog.json`, together with the pin it came from. The saved copy is used only when its hash matches the lock and its pin matches the manifest; otherwise a command that changes the repository fetches it again, and a read-only one reports drift from what was last applied. Shared declarations then resolve against the built-in and shared catalogs only, so the result does not depend on who runs the command. Ignored local declarations also see the personal catalog.
 
 ## Skill placement
 
-A skill used by components is written once under the repository root, as real files. Links from each component were rejected: one user reports that Antigravity on macOS ignores linked skill folders, and agents started at the root would still not find them. `skillLayout` in the locked recipe records this choice. Locks without it keep one copy per component until `update`, and older versions reject locks that have it instead of moving the files back. When scopes hold different content under one name, only the root scope's skill, if any, is placed at the root.
+A skill used by components is written once under the repository root, as real files. Links from each component were rejected: one user reports that Antigravity on macOS ignores linked skill folders, and agents started at the root would still not find them. `skillLayout` in the locked recipe records this choice. Locks without it keep one copy per component until their profiles are refreshed (`update`, `catalog use`, `catalog update`), and older versions reject locks that have it instead of moving the files back. When scopes hold different content under one name, only the root scope's skill, if any, is placed at the root.
 
 ## Local-only content
 

@@ -208,6 +208,12 @@ pub fn resolve_skill_request(
             ));
         }
         let name = validate_id(req.source)?;
+        if !catalog.skills.contains_key(&name) && catalog.for_scope(true).skills.contains_key(&name) {
+            return Err(ShellError::runtime_with_help(
+                format!("Skill {name} is only in your personal catalog"),
+                "This repository uses a shared catalog. Add --local to install the skill for yourself, or add it to the shared catalog",
+            ));
+        }
         if !catalog.skills.contains_key(&name) {
             return Err(ShellError::runtime_with_help(
                 format!("Unknown skill: {name}"),

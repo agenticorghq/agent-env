@@ -218,7 +218,83 @@ fn personal_skills_still_come_from_the_personal_catalog() {
     w.ok("home-a", &["skill", "install", "my-notes", "--local", "--no-hooks"]);
     w.ok("home-a", &["skill", "install", "billing-rules", "--local", "--no-hooks"]);
     w.ok("home-a", &["update", "--no-hooks"]);
-    w.fails("home-a", &["skill", "install", "my-notes", "--no-hooks"]);
+    let err = w.fails("home-a", &["skill", "install", "my-notes", "--no-hooks"]);
+    assert!(err.contains("--local"), "{err}");
+    let list = w.ok("home-a", &["skill", "list"]);
+    assert!(list.lines().any(|l| l.starts_with("my-notes") && l.contains("personal (--local)")), "{list}");
+    assert!(w.ok("home-a", &["skill", "show", "my-notes"]).contains("personal (--local)"));
+
+    // Losing the personal catalog is not a problem with the shared one.
+    fs::remove_file(w.path("home-a/.agent-env/catalog.json")).unwrap();
+    let err = w.fails("home-a", &["update", "--no-hooks"]);
+    assert!(err.contains("Unknown skill: my-notes") && err.contains("skill remove"), "{err}");
+    assert!(!err.contains("catalog update"), "{err}");
+}
+
+#[test]
+fn a_pin_changed_by_hand_is_reported_as_drift() {
+    let w = World::new();
+    w.pin();
+    w.ok("home-a", &["profile", "install", "acme", "--no-hooks"]);
+    let next = w.publish("Acme stack 2", "Use decimal strings.");
+    let mut manifest = w.json(".agents/env.json");
+    manifest["catalog"]["revision"] = json!(next);
+    fs::write(w.path("repo/.agents/env.json"), manifest.to_string()).unwrap();
+
+    let err = w.fails("home-b", &["apply", "--check"]);
+    assert!(!err.contains("Unknown") && err.contains("Repository drift"), "{err}");
+    w.ok("home-b", &["info"]);
+    w.ok("home-b", &["update", "--no-hooks"]);
+    assert!(w.skill().contains("decimal strings"));
+    w.ok("home-b", &["apply", "--check"]);
+}
+
+#[test]
+fn a_built_in_profile_with_a_personal_skill_is_noted() {
+    let w = World::new();
+    let overlay = json!({
+        "schema": 1,
+        "skills": { "engineering-protocol": {
+            "policy": "auto", "files": { "SKILL.md": skill_md("engineering-protocol", "Mine.") }
+        } },
+    });
+    fs::create_dir_all(w.path("home-a/.agent-env")).unwrap();
+    w.ok("home-a", &["profile", "create", "plain", "--description", "P", "--skills", "engineering-protocol"]);
+    let file = w.path("home-a/.agent-env/catalog.json");
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    saved["skills"] = overlay["skills"].clone();
+    fs::write(&file, saved.to_string()).unwrap();
+    let note = w.ok("home-a", &["profile", "install", "plain", "--no-hooks", "--harnesses", "codex"]);
+    assert!(note.contains("personal catalog: engineering-protocol, plain"), "{note}");
+}
+
+#[test]
+fn completion_follows_the_repository_catalog() {
+    let w = World::new();
+    w.pin();
+    w.ok("home-a", &["profile", "list"]);
+    let complete = |dir: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_agent-env"))
+            .args(["--", "agent-env", "profile", "install", ""])
+            .current_dir(w.path(dir))
+            .env("HOME", w.path("home-a"))
+            .env("AGENT_ENV_CACHE_DIR", w.path("home-a/cache"))
+            .env("COMPLETE", "zsh")
+            .env("_CLAP_COMPLETE_INDEX", "3")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(complete("repo").contains("acme"));
+    let elsewhere = complete("home-b");
+    assert!(elsewhere.contains("svelte") && !elsewhere.contains("acme"), "{elsewhere}");
+}
+
+#[test]
+fn showing_an_absent_personal_catalog_prints_a_usable_one() {
+    let w = World::new();
+    let shown: Value = serde_json::from_str(&w.ok("home-b", &["catalog", "show", "--json"])).unwrap();
+    assert_eq!(shown, json!({ "schema": 1 }));
 }
 
 #[test]

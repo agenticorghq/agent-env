@@ -260,7 +260,6 @@ pub fn pin_catalog(
         ..Default::default()
     };
     apply_project_with_hooks(root, &catalog, opts, sources)
-        .map_err(|e| explain_missing(&catalog, e))
 }
 
 /// Stop using a shared catalog. What is installed stays as it is locked.
@@ -292,20 +291,40 @@ pub fn not_pinned() -> ShellError {
     )
 }
 
-/// Say where a missing profile or persona has to be added for this repository.
-pub fn explain_missing(catalog: &Catalog, err: ShellError) -> ShellError {
-    let ShellError::Runtime { message, help: None } = err else {
-        return err;
-    };
-    if !["Unknown profile: ", "Unknown skill: "].iter().any(|p| message.starts_with(p)) {
-        return ShellError::runtime(message);
+fn with_help(err: ShellError, help: impl FnOnce(&str) -> Option<String>) -> ShellError {
+    match err {
+        ShellError::Runtime { message, help: None } => {
+            let help = help(&message);
+            ShellError::Runtime { message, help }
+        }
+        other => other,
     }
-    let help = match &catalog.shared {
-        Some(ctx) => format!(
-            "This repository uses the shared catalog {}. Add it there, then run `agent-env catalog update`. Your personal catalog is not used here, because teammates do not have it",
-            ctx.saved.describe()
-        ),
-        None => "Run `agent-env profile list` for the names. If it is a teammate's custom profile, they can share it with this repository: `agent-env catalog use <owner/repo>`".to_string(),
-    };
-    ShellError::runtime_with_help(message, help)
+}
+
+/// Say where a profile or skill that a shared declaration needs has to be added.
+pub fn explain_missing(catalog: &Catalog, err: ShellError) -> ShellError {
+    with_help(err, |message| {
+        let is_profile = message.starts_with("Unknown profile: ");
+        if !is_profile && !message.starts_with("Unknown skill: ") {
+            return None;
+        }
+        Some(match &catalog.shared {
+            Some(ctx) => format!(
+                "This repository uses the shared catalog {}. Add it there, then run `agent-env catalog update`. Your personal catalog is not used here, because teammates do not have it",
+                ctx.saved.describe()
+            ),
+            None => format!(
+                "Run `agent-env {} list` for the names. If it is a teammate's own, they can share it with this repository: `agent-env catalog use <owner/repo>`",
+                if is_profile { "profile" } else { "skill" }
+            ),
+        })
+    })
+}
+
+pub fn explain_missing_local(err: ShellError) -> ShellError {
+    with_help(err, |message| {
+        message.starts_with("Unknown skill: ").then(|| {
+            "This is a personal declaration in .agents/env.local.json. Put the skill back in ~/.agent-env/catalog.json, or remove the declaration with `agent-env skill remove <name> --local`".to_string()
+        })
+    })
 }

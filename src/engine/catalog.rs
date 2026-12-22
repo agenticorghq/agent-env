@@ -182,16 +182,16 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
         return Ok(base.clone());
     }
     let ov = ov_val.as_object().ok_or_else(|| {
-        ShellError::runtime("Invalid user catalog overlay: expected object with schema: 1")
+        ShellError::runtime("Invalid catalog: expected object with schema: 1")
     })?;
     if ov.get("schema").and_then(|v| v.as_u64()) != Some(1) {
         return Err(ShellError::runtime(
-            "Invalid user catalog overlay: expected object with schema: 1",
+            "Invalid catalog: expected object with schema: 1",
         ));
     }
     if !ov.keys().all(|k| OVERLAY_TOP_KEYS.contains(&k.as_str())) {
         return Err(ShellError::runtime(
-            "Invalid user catalog overlay fields (allowed: schema, skills, plugins, specialists, profiles, global)",
+            "Invalid catalog fields (allowed: schema, skills, plugins, specialists, profiles, global)",
         ));
     }
 

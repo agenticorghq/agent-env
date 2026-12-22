@@ -8,7 +8,9 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use agent_env::engine::model::{Catalog, Recipe, built_in_catalog, stable_key};
+use agent_env::engine::model::{
+    Catalog, GitSource, Recipe, RecipeScope, Skill, SkillLayout, built_in_catalog, stable_key,
+};
 use agent_env::engine::project::{
     ApplyProjectOptions, SHARED_LOCK, apply_project, check_project, install_project_profile,
     read_project, remove_project_profile,
@@ -187,4 +189,62 @@ fn personal_component_skills_are_linked_from_the_root() {
     assert!(wanted.contains_key(".agents/skills/agent-env-local-svelte-5"));
     assert!(wanted.contains_key(".claude/skills/agent-env-local-svelte-5"));
     assert!(wanted.keys().all(|k| !k.starts_with("apps/")), "{:?}", wanted.keys());
+}
+
+#[test]
+fn only_different_content_in_the_same_directory_keeps_a_skill_in_its_component() {
+    let skill = |policy: &str, git_ref: &str| Skill {
+        name: "s".to_string(),
+        policy: policy.to_string(),
+        git: Some(GitSource {
+            repo: "acme/s".to_string(),
+            revision: "a".repeat(40),
+            path: ".".to_string(),
+            git_ref: Some(git_ref.to_string()),
+        }),
+        files: None,
+    };
+    let homes = |web: Skill, admin: Skill| {
+        let scope = |path: &str, skill: Skill| RecipeScope {
+            path: path.to_string(),
+            profiles: vec![],
+            profile_skills: None,
+            skills: vec![skill],
+            agents: vec![],
+        };
+        let recipe = Recipe {
+            version: "1".to_string(),
+            architecture: String::new(),
+            harnesses: None,
+            skill_layout: Some(SkillLayout::Root),
+            scopes: vec![scope("web", web), scope("admin", admin)],
+            plugins: vec![],
+        };
+        let home = |i: usize| {
+            let scope: &RecipeScope = &recipe.scopes[i];
+            recipe.skill_home(scope, &scope.skills[0]).to_string()
+        };
+        [home(0), home(1)]
+    };
+    // The same commit reached through another branch, and a private copy next to a visible one.
+    assert_eq!(homes(skill("auto", "main"), skill("auto", "v1")), [".", "."]);
+    assert_eq!(homes(skill("auto", "main"), skill("private", "main")), [".", "."]);
+    assert_eq!(homes(skill("auto", "main"), skill("manual", "main")), ["web", "admin"]);
+}
+
+#[test]
+fn switching_harnesses_keeps_an_older_layout() {
+    let tmp = repo(&["apps/web"]);
+    let root = tmp.path();
+    let cat = inline_catalog();
+    install(root, &cat, "svelte", "apps/web");
+    make_legacy(root, &cat);
+    // An edited manifest no longer matches the lock.
+    let path = root.join(".agents/env.json");
+    let mut manifest: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["harnesses"] = serde_json::json!(["codex"]);
+    fs::write(&path, manifest.to_string()).unwrap();
+    update(root, &cat, false);
+    assert!(root.join("apps/web/.agents/skills/svelte-5/SKILL.md").is_file());
+    assert!(!holds_files(&root.join(".agents/skills")));
 }
