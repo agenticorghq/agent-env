@@ -9,6 +9,7 @@ use crate::engine::model::{
     assert_single_line_safe, expand, is_default_harnesses, is_valid_formula, normalize_harnesses,
     validate_id, validate_plugin, validate_skill,
 };
+use crate::engine::persona::{PersonaSettings, merge_setting_fields};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{private_json, read_json_or, replace, with_lock};
 
@@ -34,10 +35,13 @@ const PROFILE_OVERLAY_FIELDS: [&str; 7] = [
     "replace",
     "replaceFields",
 ];
-const SPECIALIST_OVERLAY_FIELDS: [&str; 5] = [
+const SPECIALIST_OVERLAY_FIELDS: [&str; 8] = [
     "description",
     "skills",
     "body",
+    "model",
+    "tools",
+    "disallowedTools",
     "replace",
     "replaceFields",
 ];
@@ -331,12 +335,18 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
                         ))
                     })?
             };
+            let settings = prev
+                .as_ref()
+                .map(|p| p.settings.clone())
+                .unwrap_or_default()
+                .with_overlay(raw_obj, &format!("Specialist {name}"))?;
             merged.specialists.insert(
                 name.clone(),
                 SpecialistSpec {
                     description,
                     skills,
                     body,
+                    settings,
                 },
             );
             if prev.is_some() {
@@ -767,6 +777,7 @@ fn merge_profile_record(
 
 fn merge_specialist_record(
     name: &str,
+    built_in: Option<&PersonaSettings>,
     prev: &Map<String, Value>,
     patch: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ShellError> {
@@ -816,6 +827,13 @@ fn merge_specialist_record(
     } else if let Some(b) = prev.get("body") {
         next.insert("body".to_string(), b.clone());
     }
+
+    next.extend(merge_setting_fields(
+        prev,
+        patch,
+        built_in,
+        &format!("Specialist {name}"),
+    )?);
 
     let mut next_replace_fields = existing_replaced;
     let is_replacing = incoming_replaced.contains("skills");
@@ -999,7 +1017,8 @@ pub fn upsert_specialist(
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            let merged = merge_specialist_record(&name, &prev, patch_obj)?;
+            let built_in = base.specialists.get(&name).map(|s| &s.settings);
+            let merged = merge_specialist_record(&name, built_in, &prev, patch_obj)?;
             specs.insert(name.clone(), Value::Object(merged));
             Ok(())
         },
@@ -1120,7 +1139,8 @@ pub fn apply_catalog_patch(
                         .and_then(|v| v.as_object())
                         .cloned()
                         .unwrap_or_default();
-                    let merged = merge_specialist_record(name, &prev, raw_obj)?;
+                    let built_in = base.specialists.get(name).map(|s| &s.settings);
+                    let merged = merge_specialist_record(name, built_in, &prev, raw_obj)?;
                     bucket.insert(name.clone(), Value::Object(merged));
                 }
             }
@@ -1604,6 +1624,7 @@ pub fn build_creation_prompt(
             "2. One-line role description (when should the coordinator delegate to this persona?).".to_string(),
             "3. Required skills from the live list above (or note if a new skill is needed first).".to_string(),
             "4. Operating instructions (`body`): domain invariants, review checklist, boundaries, and verification expectations.".to_string(),
+            "5. Optional, only if they ask for it: `model`, `tools` and `disallowedTools`, each keyed by agent (`claude`, `codex`, `antigravity`, `cursor`, `copilot`) with that agent's own names. Codex and Cursor accept `model` only; `disallowedTools` is Claude Code only. Leave them out to inherit the session's model and tools.".to_string(),
             String::new(),
             "## Apply via CLI (flags or stdin JSON)".to_string(),
             "```sh".to_string(),
@@ -1615,7 +1636,7 @@ pub fn build_creation_prompt(
             "}".to_string(),
             "EOF".to_string(),
             "```".to_string(),
-            format!("Or directly with flags: `agent-env persona create {target} --description \"...\" --skills a,b --body \"...\"` (alias: `agent-env specialist create`)."),
+            format!("Or directly with flags: `agent-env persona create {target} --description \"...\" --skills a,b --body \"...\"` (alias: `agent-env specialist create`). Settings flags: `--model claude=sonnet`, `--tools claude=Read,Grep`, `--disallowed-tools claude=Edit,Write`; `--model claude=` clears one."),
             "Add `--replace` to replace the skills list instead of merging additively (omit `--body` for an empty body).".to_string(),
             "Note: To create a brand-new skill + specialist + profile in one atomic command, run `agent-env catalog create`.".to_string(),
         ]);
@@ -1626,7 +1647,7 @@ pub fn build_creation_prompt(
         "## Questions to ask the user".to_string(),
         "1. What capability, persona (specialist), or stack profile do they want to add or enrich?".to_string(),
         "2. If adding a custom skill: name, invocation policy (`auto`, `manual`, or `private`), and either inline `SKILL.md` instructions (with YAML frontmatter `name:`) or a pinned GitHub source (`repo`, 40-char `revision`, `path`).".to_string(),
-        "3. If adding or enriching a specialist (persona): name, role description, required `skills`, and focused `body` instructions.".to_string(),
+        "3. If adding or enriching a specialist (persona): name, role description, required `skills`, focused `body` instructions, and optionally per-agent `model`, `tools` or `disallowedTools`.".to_string(),
         "4. If adding or enriching a profile: name, description, `extends` (from live profiles), `skills`, and `agents`.".to_string(),
         String::new(),
         "## Apply via CLI (single atomic validated write)".to_string(),

@@ -3,6 +3,7 @@ pub mod git_exclude;
 pub mod global;
 pub mod mcp;
 pub mod model;
+pub mod persona;
 pub mod plugins;
 pub mod project;
 pub mod render;

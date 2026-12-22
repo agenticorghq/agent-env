@@ -142,10 +142,47 @@ agent-env catalog remove <profile|persona|specialist|skill|plugin|machine-skill|
 ```
 
 - `persona` and `specialist` are CLI aliases (the JSON overlay bucket is `"specialists"`).
+- A persona can set `model`, `tools` and `disallowedTools` per agent; see [Persona model and tools](#persona-model-and-tools).
 - Optional `"plugins": { "<key>": { "agent": "claude"|"antigravity", "id": "...", "repo": "...", "revision": "<40-sha>" } }` can be attached to any profile (`profiles.<name>.plugins`) or machine-wide (`global.plugins`).
 - Optional `"global": { "skills": [...], "plugins": [...], "tools": [["bin", "formula"]] }` extends machine-wide setup (`global.skills` cannot use `policy: "private"`).
 - `agent-env profile list` marks new profiles `(custom)` and enriched built-ins `(extended)`.
 - To bake defaults into the distributed binary itself, edit [`catalog/agent-env.yml`](../catalog/agent-env.yml) (and built-in skill files under `catalog/skills/<name>/SKILL.md`), cut a SemVer release via **Actions → Cut Release** (or run `node --experimental-strip-types scripts/bump-version.ts patch` and push `vX.Y.Z`; see [docs/releasing.md](releasing.md)), and run `agent-env machine apply`.
+
+### Persona model and tools
+
+By default a persona uses the session's model and tools. To change that, set values per agent, using that agent's own names:
+
+```sh
+agent-env persona create billing-reviewer \
+  --model claude=sonnet --model codex=<model-id> --model antigravity=pro \
+  --disallowed-tools claude=Edit,Write
+agent-env persona create billing-reviewer --model claude=     # Clear one value
+```
+
+The same settings in JSON (`persona create --stdin`, `catalog create --stdin`), where `null` clears a value:
+
+```json
+{
+  "model": { "claude": "sonnet", "codex": "<model-id>", "antigravity": "pro" },
+  "tools": { "antigravity": ["read_file", "run_command"] },
+  "disallowedTools": { "claude": ["Edit", "Write"] }
+}
+```
+
+| Setting | Claude Code | Codex | Antigravity | Cursor | Copilot |
+|---|---|---|---|---|---|
+| `model` | Alias, full model ID or `inherit` | Model ID | `inherit`, `flash` or `pro` | Model ID or `inherit`; options such as `[effort=high]` | Model ID |
+| `tools` (permitted tools) | Only these; accepts `Bash(git log *)` and `mcp__server__*` | Not supported | Exact names; see below | Not supported | Aliases such as `read`, `edit`, `execute` or `search`, and `server/*` or `server/tool` |
+| `disallowedTools` (all but these) | Yes: bare tool names, `mcp__server` or `mcp__*`; no parentheses | Not supported | Not supported | Not supported | Not supported |
+
+- Unsupported combinations are rejected instead of being ignored. AgentEnv checks the format, not whether a model or tool exists: a wrong Antigravity tool name can hang the subagent.
+- Antigravity receives `tools` as its permitted-tools list. AgentEnv has not verified that this removes Antigravity's default tools, so do not rely on it as a restriction.
+- AgentEnv has not verified that the part in parentheses, as in `Bash(git log *)`, limits a Claude subagent. Use Claude's `permissions` rules for that.
+- A new value replaces the old one for that agent and leaves other agents alone. This also works on built-in personas.
+- Withholding `Edit` and `Write` guides a persona but is not a sandbox: it can still change files through `Bash`.
+- The built-in `architecture-reviewer` and `api-security-reviewer` withhold `Edit`, `Write` and `NotebookEdit` in Claude Code. No built-in persona sets a model.
+- Existing repositories pick up changed settings on `agent-env update`.
+- Upgrade AgentEnv for everyone who works in a repository before using these settings. Older versions do not know them: `apply` drops them from the lock and the agent files, and a personal catalog that contains them is rejected. Before rolling back AgentEnv, delete the `model`, `tools` and `disallowedTools` keys from the personas in `~/.agent-env/catalog.json`.
 
 ---
 

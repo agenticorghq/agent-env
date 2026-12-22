@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::engine::catalog::{build_creation_prompt, upsert_specialist};
 use crate::engine::global::global_root;
 use crate::engine::model::{built_in_catalog, validate_id};
+use crate::engine::persona::PersonaSettings;
 use crate::error::CliError;
 use crate::features::{
     complete_personas, load_active_catalog, parse_csv_list, read_stdin_json,
@@ -39,11 +40,11 @@ pub enum PersonaCmd {
         name: Option<String>,
 
         /// Print an agent-ready interview prompt with live catalog context
-        #[arg(long, conflicts_with_all = ["stdin", "description", "skills", "body", "replace"])]
+        #[arg(long, conflicts_with_all = ["stdin", "description", "skills", "body", "model", "tools", "disallowed_tools", "replace"])]
         prompt: bool,
 
         /// Read specialist JSON definition from stdin
-        #[arg(long, conflicts_with_all = ["description", "skills", "body"])]
+        #[arg(long, conflicts_with_all = ["description", "skills", "body", "model", "tools", "disallowed_tools"])]
         stdin: bool,
 
         /// One-line role description
@@ -58,10 +59,69 @@ pub enum PersonaCmd {
         #[arg(long)]
         body: Option<String>,
 
+        /// Model for one agent, in that agent's own naming; repeatable, empty value clears
+        #[arg(long, value_name = "AGENT=MODEL")]
+        model: Vec<String>,
+
+        /// Permitted tools for one agent (claude, antigravity, copilot); repeatable, empty value clears
+        #[arg(long, value_name = "AGENT=TOOL,TOOL")]
+        tools: Vec<String>,
+
+        /// Tools to withhold (claude only); repeatable, empty value clears
+        #[arg(long, value_name = "AGENT=TOOL,TOOL")]
+        disallowed_tools: Vec<String>,
+
         /// Replace skills list instead of merging additively
         #[arg(long)]
         replace: bool,
     },
+}
+
+/// Parses repeated `agent=value` flags into the JSON shape used by the catalog overlay.
+fn parse_agent_values(flag: &str, values: &[String], is_list: bool) -> Result<Value, ShellError> {
+    let mut out = Map::new();
+    for raw in values {
+        let (agent, value) = raw
+            .split_once('=')
+            .map(|(agent, value)| (agent.trim(), value.trim()))
+            .filter(|(agent, _)| !agent.is_empty())
+            .ok_or_else(|| {
+                ShellError::usage(format!("{flag} expects <agent>=<value>, got '{raw}'"))
+            })?;
+        let parsed = if value.is_empty() {
+            Value::Null
+        } else if is_list {
+            let names = split_tools(value);
+            if names.is_empty() {
+                return Err(ShellError::usage(format!(
+                    "{flag} '{raw}' names no tools; use {flag} {agent}= to clear it"
+                )));
+            }
+            json!(names)
+        } else {
+            json!(value)
+        };
+        if out.insert(agent.to_string(), parsed).is_some() {
+            return Err(ShellError::usage(format!("{flag} sets '{agent}' more than once")));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// Splits on commas outside parentheses, so `Agent(worker,researcher)` stays one entry.
+fn split_tools(raw: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    raw.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == ',' && depth == 0
+    })
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .collect()
 }
 
 #[derive(Serialize)]
@@ -70,6 +130,8 @@ struct PersonaListEntry {
     description: String,
     skills: Vec<String>,
     source: String,
+    #[serde(flatten)]
+    settings: PersonaSettings,
 }
 
 impl ToTableRow for PersonaListEntry {
@@ -116,6 +178,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
                         description: spec.description.clone(),
                         skills: spec.skills.clone(),
                         source: source.to_string(),
+                        settings: spec.settings.clone(),
                     }
                 })
                 .collect();
@@ -140,13 +203,18 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
             } else {
                 "built-in"
             };
-            let data = json!({
+            let mut data = json!({
                 "name": id_name,
                 "source": source_label,
                 "description": spec.description,
                 "skills": spec.skills,
                 "body": spec.body,
             });
+            if let (Some(out), Value::Object(settings)) =
+                (data.as_object_mut(), json!(spec.settings))
+            {
+                out.extend(settings);
+            }
             if ctx.json {
                 ctx.write_json(&data)?;
                 return Ok(());
@@ -167,6 +235,9 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
                     spec.skills.join(", ")
                 }
             ))?;
+            for (label, value) in spec.settings.summary() {
+                ctx.println_out(&format!("{label}: {value}"))?;
+            }
             let trimmed = spec.body.trim();
             if !trimmed.is_empty() {
                 ctx.println_out(&format!("\n{trimmed}"))?;
@@ -180,9 +251,17 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
             description,
             skills,
             body,
+            model,
+            tools,
+            disallowed_tools,
             replace,
         } => {
-            let has_flags = description.is_some() || skills.is_some() || body.is_some();
+            let has_flags = description.is_some()
+                || skills.is_some()
+                || body.is_some()
+                || !model.is_empty()
+                || !tools.is_empty()
+                || !disallowed_tools.is_empty();
             if *replace && !*stdin && skills.is_none() {
                 return Err(ShellError::usage("--replace requires --stdin or --skills").into());
             }
@@ -222,6 +301,15 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
                 }
                 if let Some(b) = body {
                     map.insert("body".to_string(), Value::String(b.clone()));
+                }
+                for (field, flag, values, is_list) in [
+                    ("model", "--model", model, false),
+                    ("tools", "--tools", tools, true),
+                    ("disallowedTools", "--disallowed-tools", disallowed_tools, true),
+                ] {
+                    if !values.is_empty() {
+                        map.insert(field.to_string(), parse_agent_values(flag, values, is_list)?);
+                    }
                 }
                 if *replace {
                     map.insert("replace".to_string(), Value::Bool(true));

@@ -127,6 +127,26 @@ skills:
     name: dotnet-engineering
     policy: auto
     path: skills/dotnet-engineering
+  rust-engineering:
+    name: rust-engineering
+    policy: auto
+    path: skills/rust-engineering
+  python-engineering:
+    name: python-engineering
+    policy: auto
+    path: skills/python-engineering
+  node-engineering:
+    name: node-engineering
+    policy: auto
+    path: skills/node-engineering
+  go-engineering:
+    name: go-engineering
+    policy: auto
+    path: skills/go-engineering
+  java-engineering:
+    name: java-engineering
+    policy: auto
+    path: skills/java-engineering
   tauri-engineering:
     name: tauri-engineering
     policy: auto
@@ -273,6 +293,7 @@ profiles:
     extends:
       - engineering
     skills:
+      - rust-engineering
       - rust-cli-vsa
     agents: []
   rust-backend:
@@ -291,6 +312,38 @@ profiles:
       - dotnet-engineering
     agents:
       - dotnet-developer
+  python:
+    description: Python backend (FastAPI, Django, asyncio)
+    extends:
+      - backend
+    skills:
+      - python-engineering
+    agents:
+      - python-developer
+  node:
+    description: Node.js / TypeScript backend
+    extends:
+      - backend
+    skills:
+      - node-engineering
+    agents:
+      - node-developer
+  go:
+    description: Go backend
+    extends:
+      - backend
+    skills:
+      - go-engineering
+    agents:
+      - go-developer
+  java:
+    description: Java / Spring Boot backend
+    extends:
+      - backend
+    skills:
+      - java-engineering
+    agents:
+      - java-developer
   mobile:
     description: Mobile foundation and device specialists
     extends:
@@ -379,7 +432,12 @@ specialists:
     description: Review structural changes, dependency direction, coupling and cross-component contracts.
     skills:
       - architecture-rules
-    body: Load the architecture-rules skill. Review actual dependencies, public contracts, blast radius and tests; favor cohesive changes over speculative abstractions. Return specific recommendations and evidence.
+    body: Load the architecture-rules skill. Review actual dependencies, public contracts, blast radius and tests; favor cohesive changes over speculative abstractions. Return specific recommendations and evidence. Review only; do not change files.
+    disallowedTools:
+      claude:
+        - Edit
+        - Write
+        - NotebookEdit
   ui-designer:
     description: Design and critique accessible interface behavior and visual hierarchy.
     skills:
@@ -408,26 +466,60 @@ specialists:
     body: ""
   rust-developer:
     description: Implement Rust modules and backend features.
+    # Adding a skill here breaks user profiles that list this persona with their own skills.
     skills:
       - rust-cli-vsa
       - backend-engineering
-    body: ""
+    body: Also use `rust-engineering` when it is installed.
   dotnet-developer:
     description: Implement .NET services and backend modules.
     skills:
       - dotnet-engineering
       - backend-engineering
     body: ""
+  python-developer:
+    description: Implement Python services, async code and data access.
+    skills:
+      - python-engineering
+      - backend-engineering
+      - database-engineering
+    body: Match the project's sync or async style and its package manager. Run its linter, type checker and tests, and say which services were faked.
+  node-developer:
+    description: Implement Node.js and TypeScript services.
+    skills:
+      - node-engineering
+      - backend-engineering
+      - database-engineering
+    body: Validate external data at the edge, and run the type check as well as the tests. Say which services were faked.
+  go-developer:
+    description: Implement Go services, concurrency and data access.
+    skills:
+      - go-engineering
+      - backend-engineering
+      - database-engineering
+    body: Stay within the features the go.mod version allows. Run vet and the race detector, and say which services were faked.
+  java-developer:
+    description: Implement Java and Spring Boot services.
+    skills:
+      - java-engineering
+      - backend-engineering
+      - database-engineering
+    body: Use the names of the Spring Boot major version the project is on. Run the full Maven or Gradle verification, and say which services were faked.
   database-engineer:
     description: Review query performance, schemas and migration safety.
     skills:
       - database-engineering
-    body: ""
+    body: Show query plans before and after, name the locks each migration step takes, and state how to go back. Never run a statement against production without explicit approval.
   api-security-reviewer:
     description: Review authentication, authorization and service trust boundaries.
     skills:
       - api-security
-    body: ""
+    body: Report each finding with its path from input to impact, a severity, a fix and a test that would catch it. Review only; do not change files.
+    disallowedTools:
+      claude:
+        - Edit
+        - Write
+        - NotebookEdit
   react-native-developer:
     description: Implement React Native and Expo features; delegate native and release tasks.
     skills:

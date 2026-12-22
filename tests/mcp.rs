@@ -485,7 +485,13 @@ fn list(raw: &str) -> Vec<String> {
 fn cursor_and_copilot_are_opt_in_and_clean_up_after_themselves() {
     let repo = Repo::new();
     let root: &Path = repo.dir.path();
-    let catalog = inline_catalog();
+    let mut catalog = inline_catalog();
+    let settings = json!({
+        "model": {"cursor": "gpt-x[effort=high]", "copilot": "gpt-y"},
+        "tools": {"copilot": ["read", "docs/*"]}
+    });
+    catalog.specialists.get_mut("rust-developer").unwrap().settings =
+        serde_json::from_value(settings).unwrap();
     let mut sources = Sources::default();
     let persona = |dir: &str, ext: &str| format!("{dir}/rust-developer{ext}");
     let cursor = persona(".cursor/agents", ".md");
@@ -498,6 +504,8 @@ fn cursor_and_copilot_are_opt_in_and_clean_up_after_themselves() {
 
     repo.write(".github/agents/mine.agent.md", "mine");
     set_project_harnesses(root, &catalog, &list("all"), false, false, true, &mut sources).unwrap();
+    assert!(repo.text(&cursor).contains("\nmodel: \"gpt-x[effort=high]\"\n---\n"));
+    assert!(repo.text(&copilot).contains("\nmodel: \"gpt-y\"\ntools: [\"read\",\"docs/*\"]\n---\n"));
     for path in [&cursor, &copilot] {
         let text = repo.text(path);
         assert!(text.starts_with("---\nname: rust-developer\ndescription: \""), "{text}");
