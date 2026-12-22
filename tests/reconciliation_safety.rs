@@ -404,7 +404,7 @@ fn shared_skill_rejects_and_keeps_extra_files() {
     write(&r.root, ".agents/skills/example/notes.md", "mine");
     assert_eq!(r.check(), Ok(false));
 
-    assert_error(r.try_apply(None, None), "Unmanaged files in shared skill");
+    assert_error(r.try_apply(None, None), "notes.md");
 
     assert_eq!(r.read(".agents/skills/example/notes.md"), "mine");
 }

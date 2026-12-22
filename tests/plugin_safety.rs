@@ -527,7 +527,7 @@ fn f04_blocked_removal_keeps_the_package() {
     f.apply(manifest(vec![f.agy_plugin()]));
     write(&f.root, ".agents/skills/example/SKILL.md", "external edit");
 
-    f.apply_fails(Manifest::empty(), "modified");
+    f.apply_fails(Manifest::empty(), ".agents/skills/example/SKILL.md");
 
     assert!(f.exists(AGY_DESCRIPTOR));
     assert_eq!(f.validation(AGY_KEY)["status"], "verified");
