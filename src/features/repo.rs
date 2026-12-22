@@ -6,12 +6,16 @@ use serde_json::json;
 use crate::engine::conflicts::{ConflictKind, Resolution, render_diff};
 use crate::engine::model::parse_harness_list;
 use crate::engine::project::{
-    ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, diff_project, inspect_project,
-    set_project_harnesses,
+    ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, diff_project,
+    inspect_project, read_project, set_project_harnesses, shadow_warning, shadowed_skills,
 };
+use crate::engine::shared_catalog::describe;
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{ChangeArgs, load_active_catalog, print_apply_output, require_git_root};
+use crate::features::{
+    ChangeArgs, load_rebuild_catalog, load_repo_catalog, load_saved_repo_catalog, print_apply_output,
+    require_git_root,
+};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{recover, with_lock};
@@ -74,10 +78,11 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
         );
     }
     let root = require_git_root()?;
-    let catalog = load_active_catalog()?;
 
     if args.check || args.validate {
+        let catalog = load_saved_repo_catalog(&root)?;
         let res = check_project(&root, &catalog, args.validate)?;
+        let shadowed = shadowed_skills(&root, &catalog)?;
         if args.validate {
             if ctx.json {
                 ctx.write_json(&json!({ "root": res.root, "valid": true }))?;
@@ -91,6 +96,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
                 "root": res.root,
                 "clean": res.clean,
                 "drift": res.drift,
+                "shadowedSkills": shadowed,
             }))?;
         } else if !ctx.quiet {
             for c in &res.drift {
@@ -102,11 +108,19 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
                 "Repository drift detected."
             })?;
         }
+        if let Some(warning) = shadow_warning(&shadowed) {
+            ctx.note(&warning);
+        }
         return if res.clean { Ok(()) } else { Err(CliError::Drift) };
     }
 
     let flags = args.change.flags(&root)?;
     let mut sources = Sources::default();
+    let catalog = if args.rebuild_lock {
+        load_rebuild_catalog(&root, &mut sources)?
+    } else {
+        load_repo_catalog(&root, &mut sources)?
+    };
     let out = if let Some(ref raw_h) = args.harnesses {
         let parsed = parse_harness_list(raw_h)?;
         set_project_harnesses(
@@ -140,8 +154,8 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
 pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
     let flags = args.change.flags(&root)?;
-    let catalog = load_active_catalog()?;
     let mut sources = Sources::default();
+    let catalog = load_repo_catalog(&root, &mut sources)?;
     let out = apply_project_with_hooks(
         &root,
         &catalog,
@@ -155,14 +169,20 @@ pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), C
         &mut sources,
     )?;
     print_apply_output(ctx, &out)?;
+    let declared = read_project(&root)?;
+    let mut skills = declared.shared.skills.iter().chain(&declared.local.skills);
+    if skills.any(|s| s.git.is_some()) {
+        ctx.note("Skills installed from Git keep their commit. Run `agent-env skill outdated` to check them.");
+    }
     Ok(())
 }
 
 pub fn run_diff(ctx: &mut ExecutionContext, args: &DiffArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
     let filter = Resolution::new(&root, Some(&args.paths), None)?;
-    let catalog = load_active_catalog()?;
-    let mut found = diff_project(&root, &catalog, &mut Sources::default())?;
+    let mut sources = Sources::default();
+    let catalog = load_repo_catalog(&root, &mut sources)?;
+    let mut found = diff_project(&root, &catalog, &mut sources)?;
     let known = found.iter().map(|c| c.path.clone()).collect();
     let unmatched = filter.unmatched(&known);
     found.retain(|c| filter.selects(&c.path));
@@ -213,7 +233,7 @@ pub fn run_diff(ctx: &mut ExecutionContext, args: &DiffArgs) -> Result<(), CliEr
 
 pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
-    let catalog = load_active_catalog()?;
+    let catalog = load_saved_repo_catalog(&root)?;
     let data = inspect_project(&root, &catalog, args.live)?;
     if ctx.json {
         ctx.write_json(&data)?;
@@ -225,6 +245,9 @@ pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliEr
     }
     ctx.println_out(&format!("AgentEnv repository: {}", data.root))?;
     ctx.println_out(&format!("harnesses: {}", data.harnesses.join(", ")))?;
+    if let Some(pin) = &data.shared_catalog {
+        ctx.println_out(&format!("shared catalog: {}", describe(pin)))?;
+    }
     for p in &data.profiles {
         let label = if p.profiles.is_empty() {
             "external skills".to_string()
@@ -305,6 +328,9 @@ pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliEr
     }
     for p in &data.native_pending {
         ctx.println_out(&format!("pending {p}"))?;
+    }
+    if let Some(warning) = shadow_warning(&data.shadowed_skills) {
+        ctx.println_out(&warning)?;
     }
     if data.live_native.is_none() {
         ctx.println_out("Native inventories not queried. Use info --live.")?;

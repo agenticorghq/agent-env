@@ -6,7 +6,7 @@ use crate::engine::project::{
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    ChangeArgs, load_active_catalog, print_apply_output, require_git_root,
+    ChangeArgs, load_repo_catalog, print_apply_output, require_git_root,
 };
 use crate::shell::context::ExecutionContext;
 
@@ -23,8 +23,8 @@ pub enum PluginCmd {
         /// Claude plugin@marketplace or Antigravity package name
         id: String,
 
-        /// Source GitHub repository (owner/repo)
-        #[arg(long, value_name = "owner/repo")]
+        /// Source repository (GitHub owner/repo or a Git URL)
+        #[arg(long, value_name = "owner/repo|url")]
         source: String,
 
         /// Target native agent (claude or antigravity; default: claude)
@@ -78,8 +78,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
         } => {
             let root = require_git_root()?;
             let flags = change.flags(&root)?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = install_project_plugin(
                 &root,
                 &catalog,
@@ -105,8 +105,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
         } => {
             let root = require_git_root()?;
             let flags = change.flags(&root)?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = remove_project_plugin(
                 &root,
                 &catalog,

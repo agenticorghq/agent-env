@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use clap::{Args, Subcommand};
 use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
@@ -5,13 +7,16 @@ use serde_json::{Map, Value, json};
 
 use crate::engine::catalog::{build_creation_prompt, upsert_profile};
 use crate::engine::global::global_root;
-use crate::engine::model::{built_in_catalog, expand, parse_harness_list, unknown_name, validate_id};
+use crate::engine::model::{
+    Catalog, built_in_catalog, expand, parse_harness_list, unknown_name, validate_id,
+};
 use crate::engine::project::{install_project_profile, remove_project_profile};
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    ChangeArgs, complete_profiles, load_active_catalog, parse_csv_list, print_apply_output,
-    read_stdin_json, refresh_completion_caches, require_git_root, resolve_name_with_stdin,
+    ChangeArgs, complete_profiles, custom_label, load_active_catalog, load_listing_catalog,
+    load_repo_catalog, parse_csv_list, print_apply_output, read_stdin_json,
+    refresh_completion_caches, require_git_root, resolve_name_with_stdin,
 };
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
@@ -146,17 +151,38 @@ impl ToTableRow for ProfileListEntry {
     }
 }
 
+/// Entries behind a profile that only this user's catalog defines or changes.
+fn personal_entries(catalog: &Catalog, profile: &str) -> Result<Vec<String>, ShellError> {
+    if catalog.shared.is_some() {
+        return Ok(Vec::new());
+    }
+    let used = expand(catalog, &[profile.to_string()])?;
+    let meta = &catalog.overlay;
+    let found: BTreeSet<String> = [
+        (&used.profiles, &meta.custom_profiles, &meta.extended_profiles),
+        (&used.skills, &meta.custom_skills, &meta.overridden_skills),
+        (&used.agents, &meta.custom_specialists, &meta.extended_specialists),
+        (&used.plugins, &meta.custom_plugins, &meta.overridden_plugins),
+    ]
+    .into_iter()
+    .flat_map(|(names, custom, changed)| {
+        names.iter().filter(|n| custom.contains(*n) || changed.contains(*n)).cloned()
+    })
+    .collect();
+    Ok(found.into_iter().collect())
+}
+
 pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliError> {
     match &args.command {
         ProfileCmd::List => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             refresh_completion_caches(&catalog);
             let entries: Vec<ProfileListEntry> = catalog
                 .profiles
                 .iter()
                 .map(|(name, p)| {
                     let source = if catalog.overlay.custom_profiles.contains(name) {
-                        "custom"
+                        custom_label(&catalog)
                     } else if catalog.overlay.extended_profiles.contains(name) {
                         "extended"
                     } else {
@@ -180,7 +206,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             Ok(())
         }
         ProfileCmd::Show { profile } => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             let name = validate_id(profile)?;
             let spec = catalog
                 .profiles
@@ -190,7 +216,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 })?;
             let resolved = expand(&catalog, std::slice::from_ref(&name))?;
             let source_label = if catalog.overlay.custom_profiles.contains(&name) {
-                "custom"
+                custom_label(&catalog)
             } else if catalog.overlay.extended_profiles.contains(&name) {
                 "extended"
             } else {
@@ -256,12 +282,12 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
         } => {
             let root = require_git_root()?;
             let flags = change.flags(&root)?;
-            let catalog = load_active_catalog()?;
+            let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let parsed_h = match harnesses.as_deref() {
                 Some(raw) => Some(parse_harness_list(raw)?),
                 None => None,
             };
-            let mut sources = Sources::default();
             let out = install_project_profile(
                 &root,
                 &catalog,
@@ -272,6 +298,13 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 &mut sources,
             )?;
             print_apply_output(ctx, &out)?;
+            let personal = personal_entries(&catalog, profile)?;
+            if !personal.is_empty() {
+                ctx.note(&format!(
+                    "{profile} uses entries from your personal catalog: {}. When a teammate runs `agent-env update`, it fails or puts the built-in version back. To share your catalog, put it in a Git repository and run `agent-env catalog use <owner/repo>`.",
+                    personal.join(", ")
+                ));
+            }
             Ok(())
         }
         ProfileCmd::Remove {
@@ -281,8 +314,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
         } => {
             let root = require_git_root()?;
             let flags = change.flags(&root)?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out =
                 remove_project_profile(&root, &catalog, profile, path, flags, &mut sources)?;
             print_apply_output(ctx, &out)?;

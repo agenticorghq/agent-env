@@ -15,11 +15,13 @@ use clap::Args;
 use clap_complete::engine::CompletionCandidate;
 use serde_json::{Map, Value};
 
-use crate::engine::catalog::load_catalog;
+use crate::engine::catalog::{load_catalog, read_catalog_overlay};
 use crate::engine::conflicts::Resolution;
 use crate::engine::global::global_root;
 use crate::engine::model::{Catalog, built_in_catalog, validate_id};
-use crate::engine::project::{ApplyFlags, ApplyOutput, git_root};
+use crate::engine::project::{ApplyFlags, ApplyOutput, git_root, read_project};
+use crate::engine::shared_catalog::{SHARED_CATALOG_PATH, rebuild_catalog, repo_catalog};
+use crate::engine::sources::Sources;
 use crate::shell::cache::{CachedCandidate, read_candidates, write_candidates};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
@@ -53,6 +55,63 @@ pub fn load_active_catalog() -> Result<Catalog, ShellError> {
     let root = global_root()?;
     let base = built_in_catalog();
     load_catalog(&root, &base)
+}
+
+/// The catalog for changing this repository, fetching a pinned shared catalog when it is not saved.
+pub fn load_repo_catalog(root: &Path, sources: &mut Sources) -> Result<Catalog, ShellError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    repo_catalog(root, &built_in_catalog(), overlay.as_ref(), Some(sources))?
+        .ok_or_else(|| ShellError::runtime("Shared catalog is not available"))
+}
+
+/// The catalog for `apply --rebuild-lock`, when the saved declarations or lock cannot be read.
+pub fn load_rebuild_catalog(root: &Path, sources: &mut Sources) -> Result<Catalog, ShellError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    rebuild_catalog(root, &built_in_catalog(), overlay.as_ref(), sources)
+}
+
+/// The catalog for reporting on this repository, without network access. Installed content comes
+/// from the lock, so a missing or edited saved catalog is reported as drift, not as an error here.
+pub fn load_saved_repo_catalog(root: &Path) -> Result<Catalog, ShellError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    match repo_catalog(root, &built_in_catalog(), overlay.as_ref(), None)? {
+        Some(catalog) => Ok(catalog),
+        None => load_active_catalog(),
+    }
+}
+
+/// The catalog of the current repository, if it pins a shared one.
+fn pinned_catalog() -> Result<Option<Catalog>, ShellError> {
+    let pinned = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| git_root(&cwd).ok())
+        .filter(|root| read_project(root).is_ok_and(|p| p.shared.catalog.is_some()));
+    let Some(root) = pinned else {
+        return Ok(None);
+    };
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    repo_catalog(&root, &built_in_catalog(), overlay.as_ref(), None)?
+        .map(Some)
+        .ok_or_else(|| {
+            ShellError::runtime_with_help(
+                format!("The shared catalog is missing or was changed: {SHARED_CATALOG_PATH}"),
+                "Run `agent-env apply` to restore it. If the file was edited, delete it first",
+            )
+        })
+}
+
+/// What can be installed here: the shared catalog in a repository that pins one, and otherwise the
+/// personal catalog.
+pub fn load_listing_catalog() -> Result<Catalog, ShellError> {
+    match pinned_catalog()? {
+        Some(catalog) => Ok(catalog),
+        None => load_active_catalog(),
+    }
+}
+
+/// Label for a catalog entry that is not built in.
+pub fn custom_label(catalog: &Catalog) -> &'static str {
+    if catalog.shared.is_some() { "shared" } else { "custom" }
 }
 
 pub fn require_git_root() -> Result<PathBuf, ShellError> {
@@ -159,81 +218,75 @@ pub fn print_apply_output(ctx: &mut ExecutionContext, out: &ApplyOutput) -> Resu
     Ok(())
 }
 
-pub fn refresh_completion_caches(catalog: &Catalog) {
-    let profiles: Vec<CachedCandidate> = catalog
-        .profiles
-        .iter()
-        .map(|(name, spec)| CachedCandidate {
-            name: name.clone(),
-            help: spec.description.clone(),
-        })
-        .collect();
-    write_candidates("profiles", &profiles);
-
-    let personas: Vec<CachedCandidate> = catalog
-        .specialists
-        .iter()
-        .map(|(name, spec)| CachedCandidate {
-            name: name.clone(),
-            help: spec.description.clone(),
-        })
-        .collect();
-    write_candidates("personas", &personas);
-
-    let skills: Vec<CachedCandidate> = catalog
-        .skills
-        .iter()
-        .map(|(name, spec)| CachedCandidate {
-            name: name.clone(),
-            help: format!("[{}]", spec.policy),
-        })
-        .collect();
-    write_candidates("skills", &skills);
+#[derive(Clone, Copy)]
+enum CandidateKind {
+    Profiles,
+    Personas,
+    Skills,
 }
 
-// --- Zero-network dynamic completion candidates (cache-backed + built-in fallback) ---
+impl CandidateKind {
+    fn cache_name(self) -> &'static str {
+        match self {
+            Self::Profiles => "profiles",
+            Self::Personas => "personas",
+            Self::Skills => "skills",
+        }
+    }
+
+    fn of(self, catalog: &Catalog) -> Vec<CachedCandidate> {
+        let entry = |name: &String, help: String| CachedCandidate {
+            name: name.clone(),
+            help,
+        };
+        match self {
+            Self::Profiles => {
+                let all = catalog.profiles.iter();
+                all.map(|(n, p)| entry(n, p.description.clone())).collect()
+            }
+            Self::Personas => {
+                let all = catalog.specialists.iter();
+                all.map(|(n, p)| entry(n, p.description.clone())).collect()
+            }
+            Self::Skills => {
+                let all = catalog.skills.iter();
+                all.map(|(n, s)| entry(n, format!("[{}]", s.policy))).collect()
+            }
+        }
+    }
+}
+
+/// The cache serves every directory, so a repository's own catalog never goes into it.
+pub fn refresh_completion_caches(catalog: &Catalog) {
+    if catalog.shared.is_some() {
+        return;
+    }
+    for kind in [CandidateKind::Profiles, CandidateKind::Personas, CandidateKind::Skills] {
+        write_candidates(kind.cache_name(), &kind.of(catalog));
+    }
+}
+
+/// Zero-network completion: the repository's shared catalog, the cache, or the built-in catalog.
+fn complete(kind: CandidateKind) -> Vec<CompletionCandidate> {
+    let found = match pinned_catalog() {
+        Ok(Some(catalog)) => kind.of(&catalog),
+        _ => read_candidates(kind.cache_name()),
+    };
+    let found = if found.is_empty() { kind.of(&built_in_catalog()) } else { found };
+    found
+        .into_iter()
+        .map(|c| CompletionCandidate::new(c.name).help(Some(c.help.into())))
+        .collect()
+}
 
 pub fn complete_profiles() -> Vec<CompletionCandidate> {
-    let cached = read_candidates("profiles");
-    if !cached.is_empty() {
-        return cached
-            .into_iter()
-            .map(|c| CompletionCandidate::new(c.name).help(Some(c.help.into())))
-            .collect();
-    }
-    built_in_catalog()
-        .profiles
-        .into_iter()
-        .map(|(name, spec)| CompletionCandidate::new(name).help(Some(spec.description.into())))
-        .collect()
+    complete(CandidateKind::Profiles)
 }
 
 pub fn complete_personas() -> Vec<CompletionCandidate> {
-    let cached = read_candidates("personas");
-    if !cached.is_empty() {
-        return cached
-            .into_iter()
-            .map(|c| CompletionCandidate::new(c.name).help(Some(c.help.into())))
-            .collect();
-    }
-    built_in_catalog()
-        .specialists
-        .into_iter()
-        .map(|(name, spec)| CompletionCandidate::new(name).help(Some(spec.description.into())))
-        .collect()
+    complete(CandidateKind::Personas)
 }
 
 pub fn complete_skills() -> Vec<CompletionCandidate> {
-    let cached = read_candidates("skills");
-    if !cached.is_empty() {
-        return cached
-            .into_iter()
-            .map(|c| CompletionCandidate::new(c.name).help(Some(c.help.into())))
-            .collect();
-    }
-    built_in_catalog()
-        .skills
-        .into_iter()
-        .map(|(name, spec)| CompletionCandidate::new(name).help(Some(format!("[{}]", spec.policy).into())))
-        .collect()
+    complete(CandidateKind::Skills)
 }

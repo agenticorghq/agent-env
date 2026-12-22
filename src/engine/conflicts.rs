@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use serde::Serialize;
 
 use crate::engine::mcp::MCP_RECEIPT_KIND;
+use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
 use crate::engine::render::{Lock, Receipt, receipt_actual};
 use crate::shell::error::ShellError;
 use crate::shell::exec::resolve_executable;
@@ -65,8 +66,10 @@ pub struct Resolution {
     regenerate: BTreeMap<String, Option<String>>,
 }
 
-/// Files inside plugin packages are validated as a whole, so a changed one cannot be kept.
-pub fn is_plugin_file(path: &str) -> bool {
+/// Files that only work unchanged: plugin packages are validated as a whole, and the saved shared
+/// catalog has to be the pinned one.
+fn must_match(path: &str) -> bool {
+    path == SHARED_CATALOG_PATH ||
     path.starts_with(".agents/plugins/") || path.starts_with(".agents/.local/plugins/")
 }
 
@@ -148,7 +151,7 @@ impl Resolution {
             (None, None) if everything(&self.overwrite) => Decision::Overwrite,
             (None, None) => Decision::Ask,
         };
-        if choice == Decision::Keep && is_plugin_file(path) {
+        if choice == Decision::Keep && must_match(path) {
             return Decision::Ask;
         }
         choice
@@ -279,8 +282,8 @@ pub fn conflict_error(conflicts: &[Conflict], can_diff: bool) -> ShellError {
     help.push_str(
         "Run the same command again with `--keep` to keep your files or `--overwrite` to replace them (AgentEnv saves a copy first). Add paths after either flag to choose file by file.",
     );
-    if conflicts.iter().any(|c| is_plugin_file(&c.path)) {
-        help.push_str(" Files inside a plugin can only be overwritten.");
+    if conflicts.iter().any(|c| must_match(&c.path)) {
+        help.push_str(" Files inside a plugin and the shared catalog can only be overwritten.");
     }
     ShellError::runtime_with_help(
         format!(

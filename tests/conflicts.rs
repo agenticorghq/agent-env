@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use agent_env::engine::conflicts::{ConflictKind, Resolution, render_diff};
 use agent_env::engine::mcp::McpServer;
-use agent_env::engine::model::{Catalog, GitSource, built_in_catalog};
+use agent_env::engine::model::{Catalog, built_in_catalog};
 use agent_env::engine::project::{
     ApplyFlags, ApplyOutput, ApplyProjectOptions, InstallExternalSkillArgs, SHARED_LOCK,
     SHARED_PATH, add_mcp_server, apply_project, check_project, diff_project, install_external_skill,
@@ -730,10 +730,7 @@ fn rebuild_lock_never_reuses_half_of_a_git_skill() {
     let pin = |revision: &str| {
         let cur = read_project(root).unwrap();
         let mut shared = cur.shared.clone();
-        shared.skills[0].git = GitSource {
-            revision: revision.to_string(),
-            ..shared.skills[0].git.clone()
-        };
+        shared.skills[0].git.as_mut().unwrap().revision = revision.to_string();
         let options = ApplyProjectOptions {
             shared: Some(shared),
             ..Default::default()
@@ -1600,7 +1597,7 @@ fn every_kind_of_skill_treats_links_and_folders_inside_it_the_same_way() {
         let put = |root: &Path, revision: &str, keep: Option<&[&str]>, overwrite: Option<&[&str]>| {
             let mut wanted = read_project(root)?;
             let manifest = if kind == "local" { &mut wanted.local } else { &mut wanted.shared };
-            manifest.skills[0].git.revision = revision.to_string();
+            manifest.skills[0].git.as_mut().unwrap().revision = revision.to_string();
             if kind == "private" {
                 manifest.skills[0].policy = "private".to_string();
             }
@@ -1858,6 +1855,8 @@ fn rebuild_lock_owns_a_file_that_replaced_a_folder_on_one_branch() {
     update(root, &one).unwrap();
     assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
     remove_project_profile(root, &one, "rust-backend", ".", true, &mut Sources::default()).unwrap();
+    // The component shares the copy at the root.
+    remove_project_profile(root, &one, "react", "apps/web", true, &mut Sources::default()).unwrap();
     assert!(!root.join(".agents/skills/architecture-rules").exists());
 }
 

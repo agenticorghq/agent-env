@@ -12,8 +12,8 @@ use crate::engine::conflicts::{
 };
 use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
-    GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
-    posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
+    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
+    posix_dirname, posix_join, posix_relative, specialist_name, stable_key,
     validate_component, validate_id, validate_recipe_value,
 };
 use crate::engine::sources::Sources;
@@ -633,6 +633,10 @@ fn machine_conflict(path: &str, is_block: bool) -> ShellError {
     )
 }
 
+fn global_library_base(name: &str) -> String {
+    format!(".agent-env/library/skills/{name}")
+}
+
 pub fn compile_global(
     root: &Path,
     g: &GlobalRecipe,
@@ -666,12 +670,21 @@ pub fn compile_global(
             format!("{}\n", g.protocol)
         }
     } else {
-        [
-            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.",
-            "Load the `engineering-protocol` skill for general engineering/verification rules, and load the `architecture-rules` skill when designing or coding new modules/boundaries or performing code/architecture reviews.",
-            "",
-        ]
-        .join("\n")
+        let load = |name: &str| {
+            if g.skills.iter().any(|s| s.skill.name == name && s.library) {
+                format!(
+                    "use the repository's `{name}` skill if it has one, otherwise read ~/{}/SKILL.md",
+                    global_library_base(name)
+                )
+            } else {
+                format!("load the `{name}` skill")
+            }
+        };
+        format!(
+            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.\nFor general engineering/verification rules, {}.\nWhen designing or coding new modules/boundaries or performing code/architecture reviews, {}.\n",
+            load("engineering-protocol"),
+            load("architecture-rules"),
+        )
     };
     if harnesses.contains("claude") {
         emit_text(&mut wanted, ".claude/CLAUDE.md".to_string(), &instructions, true, true)?;
@@ -703,10 +716,17 @@ pub fn compile_global(
         link_dirs.push(".gemini/antigravity-cli/skills");
     }
 
-    for s in &g.skills {
+    for GlobalSkill { skill: s, library } in &g.skills {
         let safe_name = validate_id(&s.name)?;
-        let base = format!(".agents/skills/{safe_name}");
+        let base = if *library {
+            global_library_base(&safe_name)
+        } else {
+            format!(".agents/skills/{safe_name}")
+        };
         compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), true)?;
+        if *library {
+            continue;
+        }
         for dir in &link_dirs {
             let p = format!("{dir}/{}", s.name);
             let rel = posix_relative(posix_dirname(&p), &base);
@@ -773,10 +793,13 @@ pub fn compile_repo(
         validate_component(&scope.path)?;
         let mut names = Vec::new();
         for s in &scope.skills {
-            let base = skill_base(&scope.path, &s.name, &s.policy)?;
-            compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), false)?;
+            let base = r.skill_base(scope, s)?;
+            // Another component may already have placed the same skill here.
+            if !wanted.contains_key(&format!("{base}/SKILL.md")) {
+                compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), false)?;
+            }
             if has_claude && s.policy != "private" {
-                let p = posix_join(&scope.path, &format!(".claude/skills/{}", s.name));
+                let p = posix_join(r.skill_home(scope, s), &format!(".claude/skills/{}", s.name));
                 let rel = posix_relative(posix_dirname(&p), &base);
                 add_wanted(
                     &mut wanted,
@@ -810,7 +833,7 @@ pub fn compile_repo(
                     })?;
                 refs.push(format!(
                     "- {}/SKILL.md",
-                    skill_base(&scope.path, &spec.name, &spec.policy)?
+                    r.skill_base(scope, spec)?
                 ));
             }
             let start_line = if scope.path == "." {
@@ -914,8 +937,20 @@ pub fn compile_repo(
                 format!("; native specialists: {}", names.join(", "))
             };
             components.push(format!("{} ({profile_summary})", scope.path));
+            let discoverable: Vec<&str> = scope
+                .skills
+                .iter()
+                .filter(|s| s.policy != "private")
+                .map(|s| s.name.as_str())
+                .collect();
+            // Skills at the root no longer show which component they are for, so name them.
+            let skill_summary = if r.skill_layout.is_some() && !discoverable.is_empty() {
+                format!("the relevant skills for this component: {}", discoverable.join(", "))
+            } else {
+                "the relevant local skills".to_string()
+            };
             let component_body = format!(
-                "Component: {}. Profiles: {profile_summary}.\nUse the repository architecture and the relevant local skills{specialist_summary}.\nVerify using this component's actual checks and tests.",
+                "Component: {}. Profiles: {profile_summary}.\nUse the repository architecture and {skill_summary}{specialist_summary}.\nVerify using this component's actual checks and tests.",
                 scope.path
             );
             if has_agents_doc {
@@ -1037,9 +1072,10 @@ fn localize(
 
     for scope in &r.scopes {
         for spec in &scope.skills {
-            let from = skill_base(&scope.path, &spec.name, &spec.policy)?;
+            let from = r.skill_base(scope, spec)?;
+            let home = r.skill_home(scope, spec);
             let local_name = local_skill_name(&spec.name)?;
-            let scope_hash = sha256_hex(scope.path.as_bytes());
+            let scope_hash = sha256_hex(home.as_bytes());
             let to = format!(".agents/.local/skills/{}/{}", &scope_hash[..12], local_name);
             let from_prefix = format!("{from}/");
             let skill_md_path = format!("{from}/SKILL.md");
@@ -1068,7 +1104,7 @@ fn localize(
 
             if spec.policy != "private" {
                 for dir in &skill_link_dirs {
-                    let alias = posix_join(&scope.path, &format!("{dir}/{local_name}"));
+                    let alias = posix_join(home, &format!("{dir}/{local_name}"));
                     let rel = posix_relative(posix_dirname(&alias), &to);
                     result.insert(
                         alias,

@@ -14,9 +14,10 @@ use serde_json::Value;
 use crate::engine::conflicts::{Decision, OnDisk, Resolution, on_disk, unchanged};
 use crate::engine::mcp::{MCP_RECEIPT_KIND, merge_mcp_receipts, settle_mcp_conflict};
 use crate::engine::model::{
-    Catalog, DeclaredSkill, Manifest, NativePlugin, Recipe, RecipeScope, expand, stable_key,
-    validate_manifest, validate_manifest_value,
+    Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope, Skill, expand,
+    skill_layout_for, stable_key, validate_manifest, validate_manifest_value,
 };
+use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
 use crate::engine::project::{SHARED_LOCK, SHARED_PATH, resolve_recipe};
 use crate::engine::render::{
     BEGIN_MARKER, END_MARKER, Lock, Receipt, block_range, empty_lock, receipt_hash,
@@ -364,6 +365,15 @@ fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Resul
     merged.skills = merge_entries(&base.skills, &ours.skills, &theirs.skills, |s| {
         format!("skill {} at {}", s.name, s.path)
     }, undecided)?;
+    merged.catalog = merge_entries(
+        base.catalog.as_slice(),
+        ours.catalog.as_slice(),
+        theirs.catalog.as_slice(),
+        |_| "the shared catalog".to_string(),
+        undecided,
+    )?
+    .into_iter()
+    .next();
     merged.mcp = merge_entries(&base.mcp, &ours.mcp, &theirs.mcp, |s| {
         format!("MCP server {}", s.name)
     }, undecided)?;
@@ -417,6 +427,15 @@ fn scope_at<'a>(side: Option<&'a Side>, path: &str) -> Option<&'a RecipeScope> {
     side?.recipe.as_ref()?.scopes.iter().find(|s| s.path == path)
 }
 
+/// Whether locked content is what a declaration asks for. One by name accepts any version.
+fn has_source(skill: &Skill, declared: &DeclaredSkill) -> bool {
+    match (&declared.git, &skill.git) {
+        (None, _) => true,
+        (Some(wanted), Some(found)) => wanted.same_content(found),
+        (Some(_), None) => false,
+    }
+}
+
 /// Combine what both sides had pinned for a folder.
 fn merge_scope(
     catalog: &Catalog,
@@ -456,12 +475,35 @@ fn merge_scope(
         |name, o, t| {
             let (Some(o), Some(t)) = (o, t) else { return Ok(None) };
             if let Some(d) = declared.iter().find(|d| d.name == name) {
-                return Ok([o, t].into_iter().find(|s| s.git.as_ref() == Some(&d.git)));
+                let same = o.git == t.git && o.files == t.files;
+                if d.git.is_some() || same {
+                    return Ok([o, t].into_iter().find(|s| has_source(s, d)));
+                }
             }
             pick("skill", name);
             Ok(Some(o))
         },
     )?;
+    for skill in &mut scope.skills {
+        // A skill that is declared by name takes its loading policy from there.
+        if let Some(d) = declared.iter().find(|d| d.name == skill.name && d.git.is_none()) {
+            skill.policy = d.policy.clone();
+        }
+    }
+    // Locks from older versions do not have this. Then it is worked out again when needed.
+    let provided = |s: Option<&RecipeScope>| -> Option<Vec<(String, String)>> {
+        match s {
+            Some(s) if !s.profiles.is_empty() => Some(s.profile_skills.clone()?.into_iter().collect()),
+            _ => Some(Vec::new()),
+        }
+    };
+    scope.profile_skills = match (provided(base), provided(ours), provided(theirs)) {
+        (Some(b), Some(o), Some(t)) if !scope.profiles.is_empty() => {
+            let merged = merge_entries(&b, &o, &t, |(name, _)| name.clone(), |_, o, _| Ok(o))?;
+            Some(merged.into_iter().collect())
+        }
+        _ => None,
+    };
     scope.agents = merge_entries(
         &list(base, |s| &s.agents),
         &list(ours, |s| &s.agents),
@@ -493,7 +535,7 @@ fn merge_scope(
     }
     let complete = declared
         .iter()
-        .all(|d| scope.skills.iter().any(|s| s.name == d.name && s.git.as_ref() == Some(&d.git)))
+        .all(|d| scope.skills.iter().any(|s| s.name == d.name && s.policy == d.policy && has_source(s, d)))
         && scope
             .agents
             .iter()
@@ -599,10 +641,21 @@ fn merged_recipe(
         let (b, o, t) = (value(&base), value(&ours), value(&theirs));
         if o.is_none() || (o == b && t.is_some()) { t } else { o }.unwrap_or_default()
     };
+    // Without a component there is no layout to speak of.
+    let layout = |r: &Option<Recipe>| {
+        r.as_ref().filter(|r| skill_layout_for(&r.scopes).is_some()).map(|r| r.skill_layout)
+    };
+    let skill_layout = match (skill_layout_for(&scopes), layout(&base), layout(&ours), layout(&theirs)) {
+        (None, ..) => None,
+        (fresh, _, None, None) => fresh,
+        (_, _, Some(only), None) | (_, _, None, Some(only)) => only,
+        (_, b, Some(o), Some(t)) => if b == Some(o) { t } else { o },
+    };
     let recipe = Recipe {
         version: text(|r| &r.version),
         architecture: text(|r| &r.architecture),
         harnesses: manifest.harnesses.clone(),
+        skill_layout,
         scopes,
         plugins: merged_plugins,
     };
@@ -992,6 +1045,28 @@ fn merged_files(
         }
     }
     Ok(files)
+}
+
+/// The shared catalog that the merged declarations pin, and the copies of it that the branches saved.
+pub fn merged_catalog(root: &Path) -> Result<(Option<GitSource>, Vec<Snapshot>), ShellError> {
+    let (manifest, _) = read_manifest(root, &snapshot(root, SHARED_PATH)?)?;
+    let Some(pin) = manifest.catalog else {
+        return Ok((None, Vec::new()));
+    };
+    let merge = find_merge(root)?;
+    let mut copies = Vec::new();
+    for side in merge.applied.iter().chain([&merge.ours]).chain(&merge.theirs) {
+        let Some(receipt) = side.lock.files.get(SHARED_CATALOG_PATH) else { continue };
+        let copy = if side.tree.revision.is_empty() {
+            snapshot(root, SHARED_CATALOG_PATH)?
+        } else {
+            committed(root, &side.tree, SHARED_CATALOG_PATH)?
+        };
+        if receipt_hash(&copy, receipt)?.as_deref() == Some(receipt.hash.as_str()) {
+            copies.push(copy);
+        }
+    }
+    Ok((Some(pin), copies))
 }
 
 pub fn recover_shared_lock(

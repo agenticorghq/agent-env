@@ -2,27 +2,36 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
 use clap::{Args, Subcommand};
+use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::engine::catalog::{
-    CatalogRemoveKind, read_catalog_overlay, remove_catalog_entry, set_global_harnesses,
+    CatalogRemoveKind, add_global_catalog_skill, read_catalog_overlay, remove_catalog_entry, set_global_harnesses,
     upsert_global_plugin, upsert_global_skill,
 };
 use crate::engine::global::{
-    GLOBAL_STATE, detect_installed_harnesses, global_apply, global_check, global_root,
+    GLOBAL_STATE, GlobalApplyOutput, detect_installed_harnesses, global_apply, global_check, global_root,
     has_machine_setup, inspect_global,
 };
 use crate::engine::model::{
     GitSource, NativePlugin, Skill, built_in_catalog, is_default_harnesses, parse_harness_list,
-    validate_id, validate_plugin, validate_revision, validate_skill, validate_source,
+    validate_id, validate_plugin, validate_revision, validate_source,
+};
+use crate::engine::skills::{
+    ResolvedSkill, Retarget, plan_machine_updates, preview_machine_updates, resolve_skill_request,
+    save_machine_updates,
 };
 use crate::engine::sources::{Sources, head};
 use crate::engine::updater::{
     probe_executable, refresh_installed, resolve_channel, restore_previous,
 };
 use crate::error::CliError;
-use crate::features::{load_active_catalog, refresh_completion_caches};
+use crate::features::skill::{
+    RetargetArgs, SourceSelectArgs, print_moves, print_outdated, print_source_skills,
+    unchecked_error,
+};
+use crate::features::{complete_skills, load_active_catalog, refresh_completion_caches};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::exec::sanitize_path_env;
@@ -109,8 +118,8 @@ pub enum MachinePluginCmd {
         /// Claude plugin@marketplace or Antigravity package name
         id: String,
 
-        /// Source GitHub repository (owner/repo)
-        #[arg(long, value_name = "owner/repo")]
+        /// Source repository (GitHub owner/repo or a Git URL)
+        #[arg(long, value_name = "owner/repo|url")]
         source: String,
 
         /// Target native agent (claude or antigravity; default: claude)
@@ -150,23 +159,18 @@ pub enum MachineSkillCmd {
     /// List declared global skills in the active catalog
     List,
 
-    /// Declare an external Git-pinned global skill and reconcile immediately
+    /// Install a machine-wide skill by catalog name, or from a Git repository
     Install {
-        /// Source GitHub repository (owner/repo)
-        #[arg(value_name = "owner/repo")]
-        repo: String,
+        /// Catalog skill name, GitHub owner/repo, Git URL, or the web page of a skill folder
+        #[arg(value_name = "name|owner/repo|url", add = ArgValueCandidates::new(complete_skills))]
+        source: String,
 
-        /// Skill identifier
+        #[command(flatten)]
+        select: SourceSelectArgs,
+
+        /// List the skills the repository offers without installing anything
         #[arg(long)]
-        skill: String,
-
-        /// Relative path to the skill directory inside the repository
-        #[arg(long, value_name = "dir")]
-        source_path: String,
-
-        /// Pinned Git commit SHA (defaults to resolving HEAD once)
-        #[arg(long, value_name = "sha")]
-        revision: Option<String>,
+        list: bool,
 
         /// Install with manual invocation policy instead of auto
         #[arg(long)]
@@ -175,6 +179,33 @@ pub enum MachineSkillCmd {
         /// Skip managed global tool installation and setup during reconcile
         #[arg(long)]
         no_tools: bool,
+    },
+
+    /// Move custom machine skills to their newest version
+    Update {
+        /// Machine skills to update (default: every custom skill from a Git source)
+        names: Vec<String>,
+
+        #[command(flatten)]
+        retarget: RetargetArgs,
+
+        /// Show the updates without changing any file
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Skip managed global tool installation and setup during reconcile
+        #[arg(long)]
+        no_tools: bool,
+    },
+
+    /// Show which custom machine skills have a newer version
+    Outdated {
+        /// Machine skills to check (default: every custom skill from a Git source)
+        names: Vec<String>,
+
+        /// Exit 1 when an update is available
+        #[arg(long)]
+        check: bool,
     },
 
     /// Remove a custom global skill declaration and reconcile immediately
@@ -254,6 +285,16 @@ impl ToTableRow for GlobalSkillListRow {
 fn is_fatal_crash_signal(sig: i32) -> bool {
     // SIGILL=4, SIGABRT=6, SIGBUS=7(Linux)/10(macOS), SIGKILL=9, SIGSEGV=11
     matches!(sig, 4 | 6 | 7 | 9 | 10 | 11)
+}
+
+fn print_global_output(ctx: &mut ExecutionContext, out: &GlobalApplyOutput) -> Result<(), ShellError> {
+    if !ctx.quiet {
+        for line in &out.lines {
+            ctx.println_out(line)?;
+        }
+        ctx.println_out(&out.summary)?;
+    }
+    Ok(())
 }
 
 pub fn run(ctx: &mut ExecutionContext, args: &MachineArgs) -> Result<(), CliError> {
@@ -677,42 +718,89 @@ pub fn run(ctx: &mut ExecutionContext, args: &MachineArgs) -> Result<(), CliErro
                 Ok(())
             }
             MachineSkillCmd::Install {
-                repo,
-                skill,
-                source_path,
-                revision,
+                source,
+                select,
+                list,
                 manual,
                 no_tools,
             } => {
-                let valid_repo = validate_source(repo)?;
-                let rev = match revision.as_deref() {
-                    Some(r) => validate_revision(r)?,
-                    None => head(&valid_repo, None)?,
-                };
-                validate_relative(source_path, false)?;
-                let spec = Skill {
-                    name: validate_id(skill)?,
-                    policy: if *manual { "manual" } else { "auto" }.to_string(),
-                    git: Some(GitSource {
-                        repo: valid_repo,
-                        revision: rev,
-                        path: source_path.clone(),
-                    }),
-                    files: None,
-                };
-                validate_skill(&spec)?;
-                let root = global_root()?;
-                let res = upsert_global_skill(&root, &built_in_catalog(), &spec)?;
-                refresh_completion_caches(&res.catalog);
-                let mut sources = Sources::default();
-                let out = global_apply(&root, &res.catalog, *no_tools, false, false, &mut sources)?;
-                if !ctx.quiet {
-                    for line in &out.lines {
-                        ctx.println_out(line)?;
-                    }
-                    ctx.println_out(&out.summary)?;
+                let request = select.request(source);
+                if *list {
+                    return print_source_skills(ctx, &request);
                 }
+                let root = global_root()?;
+                let base = built_in_catalog();
+                let mut sources = Sources::default();
+                let active = load_active_catalog()?;
+                let catalog = match resolve_skill_request(&request, &active, &mut sources)? {
+                    ResolvedSkill::Catalog { .. } if *manual => {
+                        return Err(ShellError::usage(
+                            "--manual applies to repository sources; a catalog skill keeps its catalog policy",
+                        )
+                        .into());
+                    }
+                    ResolvedSkill::Catalog { name } => {
+                        add_global_catalog_skill(&root, &base, &name)?.catalog
+                    }
+                    ResolvedSkill::Git { name, git } => {
+                        let spec = Skill {
+                            name,
+                            policy: if *manual { "manual" } else { "auto" }.to_string(),
+                            git: Some(git),
+                            files: None,
+                        };
+                        // Fetch before saving, so that a bad source never reaches the catalog.
+                        sources.skill(&spec)?;
+                        upsert_global_skill(&root, &base, &spec)?.catalog
+                    }
+                };
+                refresh_completion_caches(&catalog);
+                let out = global_apply(&root, &catalog, *no_tools, false, false, &mut sources)?;
+                print_global_output(ctx, &out)?;
                 Ok(())
+            }
+            MachineSkillCmd::Update {
+                names,
+                retarget,
+                dry_run,
+                no_tools,
+            } => {
+                let root = global_root()?;
+                let catalog = load_active_catalog()?;
+                let mut sources = Sources::default();
+                let plan =
+                    plan_machine_updates(&catalog, names, &retarget.retarget(), &mut sources)?;
+                if ctx.json {
+                    ctx.write_json(&json!({ "dryRun": dry_run, "skills": plan.rows }))?;
+                }
+                print_moves(ctx, &plan.rows)?;
+                if !plan.specs.is_empty() {
+                    // Fail before saving, or `outdated` would call an update that never arrived current.
+                    let preview = preview_machine_updates(&root, &plan.specs)?;
+                    global_apply(&root, &preview, *no_tools || *dry_run, false, true, &mut sources)?;
+                }
+                if plan.specs.is_empty() {
+                    ctx.note("No machine skill updates to apply.");
+                } else if *dry_run {
+                    ctx.note("Dry run: no files were modified.");
+                } else {
+                    let next = save_machine_updates(&root, &plan.specs)?;
+                    let out = global_apply(&root, &next, *no_tools, false, false, &mut sources)?;
+                    if !ctx.json {
+                        print_global_output(ctx, &out)?;
+                    }
+                }
+                unchecked_error(&plan.rows)
+            }
+            MachineSkillCmd::Outdated { names, check } => {
+                let catalog = load_active_catalog()?;
+                let plan = plan_machine_updates(
+                    &catalog,
+                    names,
+                    &Retarget::default(),
+                    &mut Sources::default(),
+                )?;
+                print_outdated(ctx, &plan.rows, *check)
             }
             MachineSkillCmd::Remove { name, no_tools } => {
                 let root = global_root()?;

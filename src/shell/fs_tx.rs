@@ -15,7 +15,7 @@ use super::error::ShellError;
 const MAX_BACKUPS: usize = 20;
 
 static PRUNABLE_MANAGED_DIR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*(?:\.agents/(?:skills|library|agents|plugins|\.local)|\.claude/(?:skills|agents)|\.codex/agents|\.gemini/(?:config/skills|config/plugins|antigravity-cli/skills))/.+$").unwrap()
+    Regex::new(r"^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*(?:\.agents/(?:skills|library|agents|plugins|\.local)|\.claude/(?:skills|agents)|\.codex/agents|\.agent-env/library|\.gemini/(?:config/skills|config/plugins|antigravity-cli/skills))/.+$").unwrap()
 });
 
 /// A path strictly inside a skill's own folder.
