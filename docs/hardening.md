@@ -18,7 +18,7 @@ This document records AgentEnv's reconciliation invariants, failure recovery gua
 | Personal skills | Machine copies of skills that profiles install stay outside discovery; other clashes are reported. | Machine apply layout, warning in `apply`, `apply --check` and `info` |
 | Gortex setup | Every mutating CLI command uses the same apply-and-setup path. | Profile setup and ordinary apply call the same hook |
 
-These cases live in `tests/plugin_safety.rs`, `tests/reconciliation_safety.rs` and `tests/engine_hardening.rs`, except the installer smoke check (`scripts/installer-smoke.ts`).
+These cases live in `tests/plugin_safety.rs`, `tests/reconciliation_safety.rs` and `tests/engine_hardening.rs`, except source access (unit tests in `src/engine/git_source.rs`), personal skills (`tests/skills.rs`) and the installer smoke check (`scripts/installer-smoke.ts`).
 
 ## Existing installations
 
