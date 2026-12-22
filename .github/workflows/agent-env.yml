@@ -218,7 +218,7 @@ jobs:
           HOME="$temp/home" "$bin" machine apply --validate
           # Exercise lossless toml_edit Cargo merge path on the compiled standalone binary.
           mkdir -p "$temp/cargo-home/.cargo" "$temp/stub-bin"
-          for tool in gortex agent-browser sccache rg jq uv; do
+          for tool in gortex agent-browser sccache mold rg jq uv; do
             printf '#!/bin/sh\nexit 0\n' > "$temp/stub-bin/$tool"
             chmod +x "$temp/stub-bin/$tool"
           done
