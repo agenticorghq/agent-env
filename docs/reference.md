@@ -74,7 +74,7 @@ All of these take `--path <dir>` for a component and `--local` for personal, git
 
 - Older versions stop with an error on a skill declared by catalog name, on a source outside GitHub, and on a skill at the root of its repository.
 - They ignore `ref`, which is saved by `--ref`, `--revision` and web-page URLs. `apply --check` then reports drift, and any command that edits `.agents/env.json` drops the `ref`, so a pinned skill starts to follow the default branch.
-- Before `agent-env machine rollback` to v0.2.0, remove machine skills that come from outside GitHub or from the root of a repository. The older version cannot start with them or remove them.
+- Before `agent-env machine rollback` to v0.2.0, remove machine skills and plugins that come from outside GitHub, and machine skills at the root of a repository. The older version cannot start with them or remove them.
 
 ### Private and non-GitHub repositories
 
