@@ -246,9 +246,56 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/agent-env-*
           if-no-files-found: error
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || '' }}
+      - name: Build standalone Rust binary
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          # No separate C runtime to install on the user's machine.
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          cargo clippy --locked -- -D warnings
+          cargo test --locked --lib
+          cargo build --release --locked
+          mkdir -p dist
+          cp target/release/agent-env.exe dist/agent-env-windows-x64.exe
+          sha256sum dist/agent-env-windows-x64.exe | awk '{print $1}' > dist/agent-env-windows-x64.exe.sha256
+      - name: Repository and machine smoke
+        run: bash scripts/windows-smoke.sh dist/agent-env-windows-x64.exe
+      - name: Installer smoke
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'install-home'
+          New-Item -ItemType Directory $env:USERPROFILE | Out-Null
+          $server = Start-Process -PassThru -NoNewWindow python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', 'dist'
+          try {
+            Start-Sleep -Seconds 3
+            $env:AGENT_ENV_INSTALL_SOURCE = 'http://127.0.0.1:8765'
+            Get-Content -Raw install.ps1 | Invoke-Expression
+            Get-Content -Raw install.ps1 | Invoke-Expression
+          }
+          finally { Stop-Process -Id $server.Id }
+          & (Join-Path $env:USERPROFILE '.local\bin\agent-env.exe') version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed binary failed' }
+          if ((Get-ChildItem -Force (Join-Path $env:USERPROFILE '.local\bin')).Count -ne 1) { throw 'Installer left files behind' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-x64
+          path: dist/agent-env-*
+          if-no-files-found: error
   release:
     if: github.event_name != 'pull_request' && (inputs.release_tag != '' || github.ref_type == 'tag' || github.ref == 'refs/heads/preview')
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
     concurrency:
       group: agent-env-release
@@ -266,8 +313,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 8
-          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 10
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64 windows-x64.exe; do
             bin="dist/agent-env-$target"
             sha_file="$bin.sha256"
             test -f "$bin" && test -f "$sha_file"
@@ -283,6 +330,7 @@ jobs:
             dist/agent-env-linux-arm64
             dist/agent-env-darwin-x64
             dist/agent-env-darwin-arm64
+            dist/agent-env-windows-x64.exe
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -323,7 +371,7 @@ jobs:
           # Delete any interrupted/incomplete draft releases for this tag by ID.
           draft_ids="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -r --arg tag "$tag" 'add | map(select(.draft == true and .tag_name == $tag)) | .[].id')"
           for draft_id in $draft_ids; do
-            echo "Deleting incomplete draft release #$draft_id for $tag before re-uploading all 8 assets."
+            echo "Deleting incomplete draft release #$draft_id for $tag before re-uploading all 10 assets."
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$draft_id"
           done
 

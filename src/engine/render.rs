@@ -14,6 +14,7 @@ use crate::engine::model::{
     validate_component, validate_id, validate_recipe_value,
 };
 use crate::engine::sources::Sources;
+use crate::shell::platform::HAS_MODES;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, fingerprint, link_snap, lstat, parse_json_file,
@@ -316,6 +317,18 @@ pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String
         }
         let text = snap_text(&Some(entry))?;
         return Ok(block_range(&text)?.map(|b| sha256_hex(b.raw.as_bytes())));
+    }
+    if !HAS_MODES
+        && let SnapshotEntry::File { data, .. } = &entry
+    {
+        // The executable bit cannot be read here, so accept the recorded one.
+        let executable = receipt_fingerprint(&Some(SnapshotEntry::File {
+            data: data.clone(),
+            mode: 0o755,
+        }));
+        if executable.as_deref() == Some(r.hash.as_str()) {
+            return Ok(executable);
+        }
     }
     Ok(receipt_fingerprint(&Some(entry)))
 }
@@ -1194,7 +1207,11 @@ pub fn reconcile(
 
         if let Some(w) = wanted {
             let wanted_snap = Some(w.value.clone());
-            let identical = receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap);
+            let identical = if HAS_MODES {
+                receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap)
+            } else {
+                same_snap(&before, &wanted_snap)
+            };
             if before.is_some() && !previous.is_some_and(|prev| prev.owned) && !identical {
                 return Err(ShellError::runtime(format!(
                     "Unmanaged file/link collision: {p}"

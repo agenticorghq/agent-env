@@ -2,26 +2,35 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::error::ShellError;
+use super::platform::{ExitStatusExt, HAS_MODES, PATH_LIST_SEPARATOR, PermissionsExt};
 
 pub fn sanitize_path_env(raw_path: Option<&str>) -> String {
     raw_path
         .unwrap_or("")
-        .split(':')
+        .split(PATH_LIST_SEPARATOR)
         .filter(|entry| !entry.is_empty() && Path::new(entry).is_absolute())
         .collect::<Vec<_>>()
-        .join(":")
+        .join(&PATH_LIST_SEPARATOR.to_string())
+}
+
+const EXECUTABLE_EXTENSIONS: &[&str] = if cfg!(windows) {
+    &[".exe", ".cmd", ".bat"]
+} else {
+    &[""]
+};
+
+fn is_path(name: &str) -> bool {
+    name.contains('/') || (cfg!(windows) && name.contains('\\'))
 }
 
 fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
-        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        Ok(meta) => meta.is_file() && (!HAS_MODES || meta.permissions().mode() & 0o111 != 0),
         Err(_) => false,
     }
 }
@@ -30,15 +39,17 @@ pub fn resolve_executable(name: &str, raw_path: Option<&str>) -> Option<PathBuf>
     if name.is_empty() {
         return None;
     }
-    if name.contains('/') {
+    if is_path(name) {
         let p = PathBuf::from(name);
         return if is_executable_file(&p) { Some(p) } else { None };
     }
     let clean = sanitize_path_env(raw_path);
-    for dir in clean.split(':').filter(|d| !d.is_empty()) {
-        let candidate = Path::new(dir).join(name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
+    for dir in clean.split(PATH_LIST_SEPARATOR).filter(|d| !d.is_empty()) {
+        for extension in EXECUTABLE_EXTENSIONS {
+            let candidate = Path::new(dir).join(format!("{name}{extension}"));
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
@@ -63,7 +74,12 @@ pub fn run_command(args: &[&str], cwd: &Path, opts: CommandOptions<'_>) -> Resul
         return Err(ShellError::runtime("Empty command"));
     }
 
-    let mut env_map: BTreeMap<String, String> = env::vars().collect();
+    let mut env_map: BTreeMap<String, String> = env::vars()
+        .map(|(k, v)| {
+            // Windows variable names ignore case, and PATH is usually spelled `Path`.
+            (if cfg!(windows) { k.to_ascii_uppercase() } else { k }, v)
+        })
+        .collect();
     if opts.clear_git_env {
         env_map.retain(|k, _| !k.starts_with("GIT_"));
     }
@@ -75,7 +91,7 @@ pub fn run_command(args: &[&str], cwd: &Path, opts: CommandOptions<'_>) -> Resul
     let sanitized_path = sanitize_path_env(env_map.get("PATH").map(|s| s.as_str()));
     env_map.insert("PATH".to_string(), sanitized_path.clone());
 
-    let bin = if args[0].contains('/') {
+    let bin = if is_path(args[0]) {
         PathBuf::from(args[0])
     } else {
         resolve_executable(args[0], Some(&sanitized_path)).unwrap_or_else(|| PathBuf::from(args[0]))
@@ -198,6 +214,8 @@ fn format_exit_error(args: &[&str], status: std::process::ExitStatus, stderr: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
 
     #[test]
     fn long_non_ascii_errors_are_cut_between_characters() {

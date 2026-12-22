@@ -302,6 +302,30 @@ repo/
 
 ---
 
+## Windows
+
+There is a native x64 build. It needs [Git for Windows](https://git-scm.com/download/win) and writes the same files and locks as macOS and Linux, so a team can mix systems.
+
+**Before the first use:** AgentEnv links skills into `.claude/skills/` with symbolic links, which Windows and Git turn off by default.
+
+1. Turn on Developer Mode in Windows settings (search for "Developer").
+2. Run `git config --global core.symlinks true`.
+3. Clone again any repository that already contains AgentEnv files. Without this, Git writes the links as small text files, and `agent-env apply --check` reports them as modified.
+
+**What differs:**
+
+- To update, run `install.ps1` again. `machine apply` does not update the executable, and `machine rollback` has nothing to restore.
+- `machine apply` skips machine tools and the Cargo config, as with `--no-tools`, because the tools come from Homebrew.
+- Files that Git checked out with CRLF line endings count as unchanged. AgentEnv writes LF.
+- Windows has no executable bit, so AgentEnv cannot notice when only that changed.
+- Personal files are not made private with permissions; they rely on your user profile's own access rules.
+- Shell completion is not available for PowerShell.
+- The binary is not signed, so SmartScreen may warn if you download it with a browser.
+
+In WSL, use the Linux install instead.
+
+---
+
 ## CI check
 
 `agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited, is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.

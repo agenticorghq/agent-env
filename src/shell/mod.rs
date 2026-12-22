@@ -5,5 +5,6 @@ pub mod exec;
 pub mod fs_tx;
 pub mod output;
 pub mod paths;
+pub mod platform;
 pub mod prompt;
 pub mod terminal;

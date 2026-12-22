@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +11,7 @@ use crate::engine::model::{
 };
 use crate::engine::render::{Wanted, local_plugin_base, snap_content_bytes};
 use crate::engine::sources::{Blob, Sources};
+use crate::shell::platform::{HAS_MODES, PermissionsExt};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::fs_tx::{
@@ -134,7 +134,7 @@ pub fn payload_hash(files: &BTreeMap<String, Blob>) -> Result<String, ShellError
             json!([
                 p,
                 sha256_hex(&b.data),
-                (b.mode & 0o111) != 0
+                HAS_MODES && (b.mode & 0o111) != 0
             ])
         })
         .collect();
