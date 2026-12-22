@@ -794,6 +794,12 @@ fn merge_specialist_record(
             "Invalid specialist fields: {name}"
         )));
     }
+    // Clearing settings of an unknown specialist would otherwise store nothing and look saved.
+    if built_in.is_none() && prev.is_empty() && !patch.contains_key("description") {
+        return Err(ShellError::runtime(format!(
+            "Specialist {name} requires description"
+        )));
+    }
     let existing_replaced = read_existing_replace_fields(prev, &SPECIALIST_LIST_FIELDS);
     let incoming_replaced = parse_replace_field_set(
         patch,

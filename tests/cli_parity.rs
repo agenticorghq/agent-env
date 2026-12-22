@@ -301,3 +301,15 @@ fn cli_persona_model_and_tools_flags() {
     let after = persona(&["show", "auditor", "--json"]).success().get_output().stdout.clone();
     assert_eq!(out, after);
 }
+
+#[test]
+fn cli_clearing_a_setting_of_an_unknown_persona_fails() {
+    let home = TempDir::new().unwrap();
+    cargo_bin_cmd!("agent-env")
+        .env("HOME", home.path())
+        .args(["persona", "create", "nobody", "--no-input", "--model", "claude="])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("requires description"));
+    assert!(!home.path().join(".agent-env/catalog.json").exists());
+}
