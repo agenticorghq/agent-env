@@ -205,6 +205,8 @@ fn git_with_env(
         // An empty value stops Git from falling back to SSH_ASKPASS for HTTPS prompts.
         ("GIT_ASKPASS", ""),
         ("GCM_INTERACTIVE", "never"),
+        // Callers look for specific messages, so keep them untranslated.
+        ("LC_ALL", "C"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -256,6 +258,24 @@ fn is_access_setting(key: &str) -> bool {
     }
 }
 
+/// The subset that is needed to reach a host at all and says nothing about who is asking.
+fn is_transport_setting(key: &str) -> bool {
+    key.starts_with("http.")
+        && key.rsplit('.').next().is_some_and(|name| {
+            matches!(name, "sslcainfo" | "sslcapath" | "proxy" | "proxyauthmethod")
+        })
+}
+
+/// Add `BatchMode` to OpenSSH commands so that they fail instead of asking on the terminal.
+fn without_prompts(ssh_command: &str) -> String {
+    let program = ssh_command.split_whitespace().next().unwrap_or("");
+    if program.rsplit('/').next() == Some("ssh") {
+        format!("{ssh_command} -oBatchMode=yes")
+    } else {
+        ssh_command.to_string()
+    }
+}
+
 fn parse_access_settings(raw: &[u8]) -> Vec<(String, String)> {
     String::from_utf8_lossy(raw)
         .split('\0')
@@ -299,36 +319,46 @@ fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// Environments to try in order: anonymous, then the user's Git access settings, then
-/// `GH_TOKEN`/`GITHUB_TOKEN` for github.com. Attempts stay separate so that a token taken from the
-/// environment is never saved by the user's credential helper.
-fn access_attempts(url: &str) -> Vec<BTreeMap<String, String>> {
+/// Environments to try in order: without credentials, then with the user's Git access settings,
+/// then with `GH_TOKEN`/`GITHUB_TOKEN` for github.com. Attempts stay separate so that a token taken
+/// from the environment is never saved by the user's credential helper.
+fn access_attempts(
+    url: &str,
+    settings: &[(String, String)],
+    ssh_command: Option<String>,
+    github_token: Option<String>,
+) -> Vec<BTreeMap<String, String>> {
+    let transport: Vec<(String, String)> = settings
+        .iter()
+        .filter(|(k, _)| is_transport_setting(k))
+        .cloned()
+        .collect();
     let mut attempts = Vec::new();
     let is_https = url.starts_with("https://");
     if is_https {
-        attempts.push(BTreeMap::new());
+        attempts.push(config_env(&transport));
     }
-    let settings = user_access_settings();
-    if !is_https || !settings.is_empty() {
+    if !is_https || settings.len() > transport.len() {
         let mut env = config_env(settings);
-        if let Some(cmd) = env_nonempty("GIT_SSH_COMMAND") {
-            env.insert("GIT_SSH_COMMAND".to_string(), cmd);
-        } else if !settings.iter().any(|(k, _)| k == "core.sshcommand") {
-            env.insert(
-                "GIT_SSH_COMMAND".to_string(),
-                "ssh -oBatchMode=yes".to_string(),
-            );
-        }
+        let configured = settings
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "core.sshcommand")
+            .map(|(_, v)| v.clone());
+        let ssh = ssh_command.or(configured).unwrap_or_else(|| "ssh".to_string());
+        env.insert("GIT_SSH_COMMAND".to_string(), without_prompts(&ssh));
         attempts.push(env);
     }
     if url.starts_with("https://github.com/")
-        && let Some(token) = env_nonempty("GH_TOKEN").or_else(|| env_nonempty("GITHUB_TOKEN"))
+        && let Some(token) = github_token
     {
         let helper = r#"!f() { test "$1" = get && printf 'username=x-access-token\npassword=%s\n' "$AGENT_ENV_GITHUB_TOKEN"; }; f"#;
-        let mut env = config_env(&[(
+        let mut config = transport;
+        config.push((
             "credential.https://github.com.helper".to_string(),
             helper.to_string(),
-        )]);
+        ));
+        let mut env = config_env(&config);
         env.insert("AGENT_ENV_GITHUB_TOKEN".to_string(), token);
         attempts.push(env);
     }
@@ -355,14 +385,20 @@ pub fn git_remote(args: &[&str], cwd: &Path, repo: &str, url: &str) -> Result<Ve
     ];
     full.extend_from_slice(args);
 
+    let attempts = access_attempts(
+        url,
+        user_access_settings(),
+        env_nonempty("GIT_SSH_COMMAND"),
+        env_nonempty("GH_TOKEN").or_else(|| env_nonempty("GITHUB_TOKEN")),
+    );
     let mut last = String::new();
-    for env in access_attempts(url) {
+    for env in attempts {
         match git_with_env(&full, cwd, None, env) {
             Ok(out) => return Ok(out),
             Err(e) => {
                 last = e.to_string();
-                // The host answered; other credentials would not change the outcome.
-                if ["unadvertised object", "not our ref", "timed out"]
+                // The host answered, or our own time limit passed; other credentials would not help.
+                if ["unadvertised object", "not our ref", "timed out after"]
                     .iter()
                     .any(|m| last.contains(m))
                 {
@@ -581,6 +617,43 @@ mod tests {
                 "http.proxy",
             ]
         );
+    }
+
+    #[test]
+    fn credentials_are_added_only_after_an_attempt_without_them() {
+        let setting = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let settings = [
+            setting("http.proxy", "http://proxy"),
+            setting("credential.helper", "store"),
+            setting("core.sshcommand", "ssh -i key"),
+        ];
+        let keys = |env: &BTreeMap<String, String>| -> Vec<String> {
+            env.iter()
+                .filter(|(k, _)| k.starts_with("GIT_CONFIG_KEY_"))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        let tries = access_attempts(
+            "https://github.com/o/r.git",
+            &settings,
+            None,
+            Some("tok".to_string()),
+        );
+        assert_eq!(keys(&tries[0]), ["http.proxy"]);
+        assert_eq!(keys(&tries[1]).len(), 3);
+        assert_eq!(tries[1]["GIT_SSH_COMMAND"], "ssh -i key -oBatchMode=yes");
+        assert_eq!(
+            keys(&tries[2]),
+            ["http.proxy", "credential.https://github.com.helper"]
+        );
+        assert!(tries[..2].iter().all(|t| !t.contains_key("AGENT_ENV_GITHUB_TOKEN")));
+
+        // The GitHub token goes nowhere else.
+        for url in ["https://gitlab.com/o/r.git", "https://github.com.evil.test/o/r", "git@github.com:o/r"] {
+            let tries = access_attempts(url, &settings, Some("/opt/my-ssh".to_string()), Some("tok".to_string()));
+            assert!(tries.iter().all(|t| !t.contains_key("AGENT_ENV_GITHUB_TOKEN")), "{url}");
+            assert_eq!(tries.last().unwrap()["GIT_SSH_COMMAND"], "/opt/my-ssh");
+        }
     }
 
     #[test]

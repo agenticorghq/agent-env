@@ -277,6 +277,12 @@ pub fn print_source_skills(
     Ok(())
 }
 
+fn print_notes(ctx: &ExecutionContext, rows: &[SkillStatus]) {
+    for note in rows.iter().filter_map(|r| r.note.as_deref()) {
+        ctx.note(note);
+    }
+}
+
 /// Fail after the results are printed when some sources could not be checked.
 pub fn unchecked_error(rows: &[SkillStatus]) -> Result<(), CliError> {
     let failed: Vec<String> = rows
@@ -312,10 +318,11 @@ pub fn print_outdated(
             .cloned()
             .collect();
         render_list(ctx, &shown)?;
+        print_notes(ctx, rows);
         if rows.is_empty() {
             ctx.note("No skills are declared here.");
         } else if shown.is_empty() {
-            ctx.note(&format!("All {} declared skill(s) are up to date.", rows.len()));
+            ctx.note("No updates available.");
         }
     }
     unchecked_error(rows)?;
@@ -495,8 +502,13 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 &mut Sources::default(),
             )?;
             if ctx.json {
-                ctx.write_json(&json!({ "dryRun": dry_run, "skills": out.rows }))?;
+                ctx.write_json(&json!({
+                    "dryRun": dry_run,
+                    "skills": out.rows,
+                    "warning": out.apply.as_ref().and_then(|a| a.warning.as_deref()),
+                }))?;
             }
+            print_notes(ctx, &out.rows);
             print_moves(ctx, &out.rows)?;
             match &out.apply {
                 Some(_) if ctx.json => {}

@@ -4,7 +4,7 @@ use serde_json::json;
 use crate::engine::model::parse_harness_list;
 use crate::engine::project::{
     ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, inspect_project,
-    read_project, set_project_harnesses, shadow_warning,
+    read_project, set_project_harnesses, shadow_warning, shadowed_skills,
 };
 use crate::engine::sources::Sources;
 use crate::error::CliError;
@@ -65,6 +65,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
 
     if args.check || args.validate {
         let res = check_project(&root, &catalog, args.validate)?;
+        let shadowed = shadowed_skills(&root, &catalog)?;
         if args.validate {
             if ctx.json {
                 ctx.write_json(&json!({ "root": res.root, "valid": true }))?;
@@ -78,6 +79,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
                 "root": res.root,
                 "clean": res.clean,
                 "drift": res.drift,
+                "shadowedSkills": shadowed,
             }))?;
         } else if !ctx.quiet {
             for c in &res.drift {
@@ -88,6 +90,9 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
             } else {
                 "Repository drift detected."
             })?;
+        }
+        if let Some(warning) = shadow_warning(&shadowed) {
+            ctx.note(&warning);
         }
         return if res.clean { Ok(()) } else { Err(CliError::Drift) };
     }

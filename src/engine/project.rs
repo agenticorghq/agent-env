@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::model::{
     ALL_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
-    active_harness_set, add_declared_skill, build_recipe, expand, is_all_harnesses, normalize_harnesses, skill_base, stable_key,
+    active_harness_set, add_declared_skill, build_recipe, expand, is_all_harnesses, normalize_harnesses, skill_base, skill_policies, stable_key,
     validate_component, validate_id, validate_manifest, validate_manifest_value, validate_revision,
     validate_source,
 };
@@ -170,6 +170,22 @@ pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
     })
 }
 
+/// Skills that a locked scope's profiles provide, with their policies. `None` when an older lock
+/// does not say and the active catalog lacks one of the profiles.
+pub fn profile_skill_policies(
+    catalog: &Catalog,
+    scope: &RecipeScope,
+) -> Result<Option<BTreeMap<String, String>>, ShellError> {
+    if let Some(known) = &scope.profile_skills {
+        return Ok(Some(known.clone()));
+    }
+    if scope.profiles.iter().any(|n| !catalog.profiles.contains_key(n)) {
+        return Ok(None);
+    }
+    let names = expand(catalog, &scope.profiles)?.skills;
+    Ok(Some(skill_policies(catalog, &names)))
+}
+
 /// Apply a change to a scope's declared skills without touching anything else that is locked there,
 /// so that changing one skill never refreshes the others or needs the profile's catalog.
 fn patch_scope_skills(
@@ -179,21 +195,29 @@ fn patch_scope_skills(
     after: &[DeclaredSkill],
 ) -> Result<RecipeScope, ShellError> {
     let mut scope = prior.clone();
-    let profiles_known = scope.profiles.iter().all(|n| catalog.profiles.contains_key(n));
-    let from_profile: BTreeSet<String> = if profiles_known {
-        expand(catalog, &scope.profiles)?.skills.into_iter().collect()
-    } else {
-        scope.agents.iter().flat_map(|a| a.skills.clone()).collect()
-    };
+    let provided = profile_skill_policies(catalog, &scope)?.ok_or_else(|| {
+        ShellError::runtime_with_help(
+            format!(
+                "Cannot change skills at {}: this lock predates the installed version, and its profiles are not in your catalog: {}",
+                scope.path,
+                scope.profiles.join(", ")
+            ),
+            "Ask someone who has the profile to run `agent-env update` and commit the lock",
+        )
+    })?;
     for old in before.iter().filter(|s| !after.contains(s)) {
-        if !from_profile.contains(&old.name) {
-            scope.skills.retain(|s| s.name != old.name);
-        } else if let Some(spec) = catalog.skills.get(&old.name)
-            && let Some(slot) = scope.skills.iter_mut().find(|s| s.name == old.name)
-        {
+        match provided.get(&old.name) {
             // The declaration may have overridden the profile's policy; the profile's applies again.
-            slot.policy = spec.policy.clone();
+            Some(policy) => {
+                if let Some(slot) = scope.skills.iter_mut().find(|s| s.name == old.name) {
+                    slot.policy = policy.clone();
+                }
+            }
+            None => scope.skills.retain(|s| s.name != old.name),
         }
+    }
+    if !scope.profiles.is_empty() {
+        scope.profile_skills = Some(provided);
     }
     for new in after.iter().filter(|s| !before.contains(s)) {
         add_declared_skill(catalog, &mut scope.skills, new)?;
@@ -837,7 +861,7 @@ fn claude_home() -> Option<PathBuf> {
     }
 }
 
-fn shadowed_skills(root: &Path, catalog: &Catalog) -> Result<Vec<ShadowedSkill>, ShellError> {
+pub fn shadowed_skills(root: &Path, catalog: &Catalog) -> Result<Vec<ShadowedSkill>, ShellError> {
     let Some(home) = claude_home() else {
         return Ok(Vec::new());
     };

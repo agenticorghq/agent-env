@@ -208,6 +208,14 @@ pub struct Catalog {
 pub struct RecipeScope {
     pub path: String,
     pub profiles: Vec<String>,
+    /// Policy of each skill that the profiles provide, so that a declared skill can be changed or
+    /// removed later without the profile's catalog. Absent in locks from older versions.
+    #[serde(
+        rename = "profileSkills",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile_skills: Option<BTreeMap<String, String>>,
     pub skills: Vec<Skill>,
     pub agents: Vec<Specialist>,
 }
@@ -713,6 +721,13 @@ pub fn add_declared_skill(
     Ok(())
 }
 
+pub fn skill_policies(catalog: &Catalog, names: &[String]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .map(|n| (n.clone(), catalog.skills[n].policy.clone()))
+        .collect()
+}
+
 pub fn build_recipe(
     catalog: &Catalog,
     manifest: &Manifest,
@@ -744,10 +759,12 @@ pub fn build_recipe(
             .or_insert_with(|| RecipeScope {
                 path: scope_path.clone(),
                 profiles: Vec::new(),
+                profile_skills: None,
                 skills: Vec::new(),
                 agents: Vec::new(),
             });
         scope.profiles = p.profiles;
+        scope.profile_skills = Some(skill_policies(catalog, &p.skills));
         scope.skills = p
             .skills
             .iter()
@@ -781,6 +798,7 @@ pub fn build_recipe(
             .or_insert_with(|| RecipeScope {
                 path: s.path.clone(),
                 profiles: Vec::new(),
+                profile_skills: None,
                 skills: Vec::new(),
                 agents: Vec::new(),
             });

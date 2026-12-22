@@ -67,26 +67,29 @@ All of these take `--path <dir>` for a component and `--local` for personal, git
 - **What is saved.** `.agents/env.json` records the repository, folder and exact commit. It also records `ref`, the branch or tag to follow. Without `ref`, updates follow the default branch. A skill installed with `--revision` and no `--ref` is pinned: `update` leaves it alone until you pass `--ref` or `--revision` for it. Skills declared by an older version have no `ref`, so they follow the default branch.
 - **What counts as an update.** Only a change to the skill's own files. Other commits in the same repository are ignored. If the folder moved, the skill is found again by name.
 - **What else changes.** Nothing. Installing, updating or removing one skill leaves every other locked skill as it is. `agent-env update` is the command that refreshes profile skills from the catalog.
-- **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog.
+- **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog. Versions up to v0.2.0 cannot read these declarations and stop with "missing field `git`", so teammates need to upgrade first. The same goes for repositories outside GitHub.
+- **Skills that a profile also provides** stay at the profile's version. Declaring one of them only matters after the profile is removed.
 
 ### Private and non-GitHub repositories
 
 `owner/repo` means GitHub. Any other host works with a full `https://`, `ssh://` or `user@host:path` address, for skills and for plugins. `http://`, `file://` and addresses that contain a password are rejected.
 
-Each request first runs without any of your Git configuration. If that fails, agent-env tries again with your own access settings, and then with `GH_TOKEN` or `GITHUB_TOKEN` for github.com only:
+Each request first runs without credentials. If that fails, agent-env tries again with your own access settings, and then with `GH_TOKEN` or `GITHUB_TOKEN` for github.com only:
 
 - **HTTPS** uses your Git credential helper. For GitHub, run `gh auth setup-git`.
-- **SSH** uses your agent and `~/.ssh/config`. The host must already be in `known_hosts`, because agent-env never prompts.
+- **SSH** uses your agent and `~/.ssh/config`. The host must already be in `known_hosts`, because agent-env does not prompt. A custom `core.sshCommand` that is not OpenSSH must be non-interactive by itself.
 - **Settings used** are `credential.*`, `url.*.insteadOf`, `core.sshCommand`, and the proxy, certificate and URL-scoped `extraHeader` settings under `http.*`. Hooks, aliases and everything else stay off.
 
 In CI, set `GITHUB_TOKEN`, or configure a credential helper or SSH key as you would for `git clone`. The login that `actions/checkout` leaves in the repository is not used.
+
+**Untrusted repositories.** `apply` contacts every host named in `.agents/env.json`, and offers it whatever your Git setup would offer that host. A credential helper that answers for any host will give its password to a host that a pull request adds. Use helpers scoped to one host (`credential.https://git.example.com.helper`), and do not run `apply` with credentials on pull requests you have not reviewed. `apply --check` never contacts a source.
 
 ### Personal skills with the same name
 
 Claude Code runs a personal skill from `~/.claude/skills/` instead of a repository skill with the same name. To keep the locked version in charge:
 
 - `machine apply` writes `architecture-rules` and `engineering-protocol`, which every profile also installs, to `~/.agent-env/library/skills/`. Your global instructions point there for repositories that have no version of their own. To have one listed as a personal skill anyway, run `agent-env machine skill install <name>`.
-- For any other clash with different content, repository commands print a warning, and `agent-env info` lists it.
+- For any other clash with different content, repository commands, including `apply --check`, print a warning unless you pass `-q`. `info --json` and `apply --check --json` list the skills under `shadowedSkills`.
 
 ### Native plugins
 

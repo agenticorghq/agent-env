@@ -279,6 +279,9 @@ fn follows_branches_tags_and_moved_folders_and_respects_pins() {
     assert!(w.installed("alpha").contains("one"));
     w.remote("pack", &["mv", "skills/alpha", "skills/renamed"]);
     let moved = w.commit("pack", &[("skills/renamed/SKILL.md", &skill_md("alpha", "moved"))]);
+    w.run(&["skill", "update", "alpha", "--ref", "main", "--dry-run", "--no-hooks"])
+        .success()
+        .stdout(contains(&moved[..8]));
     assert_eq!(w.json(&["skill", "outdated", "--json"])[0]["status"], "pinned");
     w.run(&["skill", "update", "--no-hooks"]).success();
     assert!(w.installed("alpha").contains("one"));
@@ -360,7 +363,59 @@ fn changing_one_skill_keeps_the_rest_of_the_lock() {
     w.commit("pack", &[("skills/alpha/SKILL.md", &skill_md("alpha", "two"))]);
     w.run(&["skill", "update", "alpha", "--no-hooks"]).success();
     w.run(&["skill", "remove", "alpha", "--no-hooks"]).success();
+    assert!(!w.repo().join(".agents/skills/alpha").exists());
     assert!(w.installed("team-rules").contains("locked"));
+    w.run(&["apply", "--check"]).success();
+}
+
+#[test]
+fn removing_a_declaration_keeps_what_the_profile_provides() {
+    let w = World::new();
+    let sha = w.commit(
+        "pack",
+        &[
+            ("skills/alpha/SKILL.md", &skill_md("alpha", "one")),
+            ("skills/beta/SKILL.md", &skill_md("beta", "one")),
+        ],
+    );
+    let overlay = w.home().join(".agent-env/catalog.json");
+    fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    let catalog = serde_json::json!({
+        "schema": 1,
+        "skills": {
+            "alpha": { "policy": "auto", "git": { "repo": PACK, "revision": sha, "path": "skills/alpha" } },
+            "team": { "policy": "auto", "files": { "SKILL.md": skill_md("team", "T") } }
+        },
+        "profiles": { "t": { "description": "T", "skills": ["alpha", "team"] } }
+    });
+    fs::write(&overlay, catalog.to_string()).unwrap();
+    w.run(&["skill", "install", PACK, "--skill", "alpha", "--no-hooks"]).success();
+    w.run(&["skill", "install", PACK, "--skill", "beta", "--no-hooks"]).success();
+    w.run(&["profile", "install", "t", "--no-hooks"]).success();
+    w.run(&["skill", "install", "team", "--manual", "--no-hooks"]).success();
+    assert!(w.installed("team").contains("disable-model-invocation"));
+
+    // The profile decides alpha's version, and that does not hold beta back.
+    w.commit(
+        "pack",
+        &[
+            ("skills/alpha/SKILL.md", &skill_md("alpha", "two")),
+            ("skills/beta/SKILL.md", &skill_md("beta", "two")),
+        ],
+    );
+    w.run(&["skill", "update", "--no-hooks"]).success().stderr(contains("alpha is also provided by a profile"));
+    assert!(w.installed("alpha").contains("one"));
+    assert!(w.installed("beta").contains("two"));
+    w.run(&["skill", "update", "alpha", "--ref", "main", "--no-hooks"]).code(2);
+
+    // Without the profile's catalog, removing the declarations leaves the profile's skills.
+    fs::remove_file(&overlay).unwrap();
+    for name in ["alpha", "beta", "team"] {
+        w.run(&["skill", "remove", name, "--no-hooks"]).success();
+    }
+    assert!(w.installed("alpha").contains("one"));
+    assert!(!w.installed("team").contains("disable-model-invocation"));
+    assert!(!w.repo().join(".agents/skills/beta").exists());
     w.run(&["apply", "--check"]).success();
 }
 
@@ -375,6 +430,9 @@ fn warns_when_a_personal_skill_hides_the_repository_version() {
         .success()
         .stderr(contains("Claude Code will run your personal copy").and(contains("svelte-5")));
     assert_eq!(w.json(&["info", "--json"])["shadowedSkills"][0]["name"], "svelte-5");
+    let check = w.json(&["apply", "--check", "--json"]);
+    assert_eq!(check["shadowedSkills"][0]["name"], "svelte-5");
+    w.run(&["apply", "--check"]).success().stderr(contains("personal copy"));
 
     // The same content is no conflict.
     fs::write(personal.join("SKILL.md"), w.installed("svelte-5")).unwrap();
@@ -441,6 +499,11 @@ fn machine_skills_install_and_update_from_git() {
     assert!(fs::read_to_string(&file).unwrap().contains("one"));
     w.run(&["machine", "skill", "update", "alpha", "--no-tools"]).success();
     assert!(fs::read_to_string(&file).unwrap().contains("two"));
+
+    w.remote("pack", &["mv", "skills/alpha", "skills/moved"]);
+    w.commit("pack", &[("skills/moved/SKILL.md", &skill_md("alpha", "three"))]);
+    w.run(&["machine", "skill", "update", "alpha", "--ref", "main", "--no-tools"]).success();
+    assert!(fs::read_to_string(&file).unwrap().contains("three"));
 
     // A source that cannot be fetched is not saved.
     let before = fs::read_to_string(w.home().join(".agent-env/catalog.json")).unwrap();

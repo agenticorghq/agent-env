@@ -14,8 +14,8 @@ use crate::engine::model::{
     validate_id, validate_revision,
 };
 use crate::engine::project::{
-    ApplyOutput, ApplyProjectOptions, apply_project_with_hooks, declare_skill, read_project,
-    resolve_recipe,
+    ApplyOutput, ApplyProjectOptions, apply_project_with_hooks, declare_skill,
+    profile_skill_policies, read_project, resolve_recipe,
 };
 use crate::engine::sources::{Blob, DiscoveredSkill, Sources};
 use crate::shell::error::ShellError;
@@ -330,6 +330,8 @@ pub struct SkillStatus {
     pub status: UpdateState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn skill_content(
@@ -347,6 +349,24 @@ fn skill_content(
     Ok(files)
 }
 
+/// Fetch a skill at a new commit. If its folder has moved there, find it by name and update `git`.
+fn relocate(
+    sources: &mut Sources,
+    name: &str,
+    git: &mut GitSource,
+) -> Result<BTreeMap<String, Blob>, ShellError> {
+    let first = match skill_content(sources, name, git) {
+        Ok(content) => return Ok(content),
+        Err(e) => e,
+    };
+    let found = sources.discover(&git.repo, &git.revision)?;
+    if found.iter().any(|s| s.name == name && s.path == git.path) {
+        return Err(first);
+    }
+    git.path = choose(&git.repo, found, Some(name), None)?.path;
+    skill_content(sources, name, git)
+}
+
 /// The newest version of a Git skill, or `None` when the installed content is already the newest.
 fn newer_version(
     sources: &mut Sources,
@@ -361,18 +381,7 @@ fn newer_version(
         revision,
         ..git.clone()
     };
-    let content = match skill_content(sources, name, &next) {
-        Ok(content) => content,
-        Err(e) => {
-            // The folder may have moved. Look the skill up by name before giving up.
-            let found = sources.discover(&next.repo, &next.revision)?;
-            if found.iter().any(|s| s.name == name && s.path == next.path) {
-                return Err(e);
-            }
-            next.path = choose(&next.repo, found, Some(name), None)?.path;
-            skill_content(sources, name, &next)?
-        }
-    };
+    let content = relocate(sources, name, &mut next)?;
     // Other commits in the repository are not updates to this skill. An installed commit that can
     // no longer be fetched counts as different.
     let same = skill_content(sources, name, git).is_ok_and(|installed| installed == content);
@@ -396,6 +405,7 @@ fn git_status(
         latest: None,
         status: UpdateState::Current,
         error: None,
+        note: None,
     };
     if git.git_ref.as_deref().is_some_and(is_revision) {
         row.status = UpdateState::Pinned;
@@ -449,12 +459,12 @@ impl Retarget<'_> {
             Some(r) => validate_revision(r)?,
             None => resolve_ref(&git.repo, git_ref.as_deref(), &sources.url_resolver())?,
         };
-        let next = GitSource {
+        let mut next = GitSource {
             revision,
             git_ref: git_ref.or_else(|| self.revision.map(str::to_string)),
             ..git.clone()
         };
-        skill_content(sources, name, &next)?;
+        relocate(sources, name, &mut next)?;
         let changed = next != *git;
         let row = SkillStatus {
             name: name.to_string(),
@@ -470,6 +480,7 @@ impl Retarget<'_> {
                 UpdateState::Current
             },
             error: None,
+            note: None,
         };
         Ok((row, changed.then_some(next)))
     }
@@ -541,7 +552,36 @@ fn plan_repo(
         let recipe = resolve_recipe(catalog, manifest, lock, local, false, None)?;
         for skill in selected {
             seen.insert(skill.name.clone());
+            let locked_scope = recipe.scopes.iter().find(|s| s.path == skill.path);
+            let from_profile = match locked_scope {
+                Some(s) => profile_skill_policies(catalog, s)?
+                    .is_some_and(|provided| provided.contains_key(&skill.name)),
+                None => false,
+            };
             let (row, git) = match &skill.git {
+                // Both must name the same commit, so only the profile can move it.
+                Some(git) if from_profile => {
+                    let reason = format!(
+                        "{} is also provided by a profile at {}, which decides its version",
+                        skill.name, skill.path
+                    );
+                    if retarget.is_set() {
+                        return Err(ShellError::runtime(reason));
+                    }
+                    let row = SkillStatus {
+                        name: skill.name.clone(),
+                        scope: scope.to_string(),
+                        path: skill.path.clone(),
+                        source: git.repo.clone(),
+                        git_ref: git.git_ref.clone(),
+                        current: git.revision.clone(),
+                        latest: None,
+                        status: UpdateState::Pinned,
+                        error: None,
+                        note: Some(reason),
+                    };
+                    (row, None)
+                }
                 Some(git) if retarget.is_set() => {
                     retarget.plan(sources, &skill.name, scope, &skill.path, git)?
                 }
@@ -553,10 +593,8 @@ fn plan_repo(
                     )));
                 }
                 None => {
-                    let locked = recipe
-                        .scopes
-                        .iter()
-                        .filter(|s| s.path == skill.path)
+                    let locked = locked_scope
+                        .into_iter()
                         .flat_map(|s| &s.skills)
                         .find(|s| s.name == skill.name);
                     (catalog_status(catalog, skill, scope, locked)?, None)
@@ -606,6 +644,7 @@ fn catalog_status(
         latest: latest.filter(|_| status == UpdateState::Outdated),
         status,
         error,
+        note: None,
     })
 }
 
