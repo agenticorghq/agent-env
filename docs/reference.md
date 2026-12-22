@@ -4,7 +4,7 @@ Detailed command reference, runtime catalog overlay format, filesystem layout, r
 
 ## Prerequisites & release channels
 
-- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`) installed separately. Homebrew is optional (used by `agent-env machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `mold` on Linux, `rg`, `jq`, `uv`).
+- **Runtime:** Git, POSIX `sh`, `curl`, and your native coding agents (`claude`, `codex`, `agy`, `cursor`, `copilot`) installed separately. Homebrew is optional (used by `agent-env machine apply` to install missing machine tools `gortex`, `agent-browser`, `sccache`, `mold` on Linux, `rg`, `jq`, `uv`).
 - **Channels:** Both `install.sh` and `agent-env machine apply` (alias: `global`) default to **stable** SemVer releases (`vX.Y.Z`) and never silently fall back to prereleases. Opt into preview/prerelease builds (`vX.Y.Z-beta.1` or `preview` branch builds) with `AGENT_ENV_CHANNEL=preview` or `agent-env machine apply --preview`.
 - **Rate limits / private forks:** Set `GITHUB_TOKEN` or `GH_TOKEN` if you need authenticated GitHub API requests.
 - **macOS signing & provenance:** Release binaries support Apple Developer ID Application signing + notarization and GitHub Build Provenance Attestations; see [docs/releasing.md](releasing.md) for setup and verification.
@@ -22,7 +22,7 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 
 | Command | Effect |
 | --- | --- |
-| `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, or `all`; `--check` exits `0/1/2`) |
+| `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, `cursor`, `copilot`, or `all`; default: the first three; `--check` exits `0/1/2`) |
 | `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agent-env/catalog.json`) |
 | `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
 | `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
@@ -32,6 +32,7 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | `agent-env catalog create [--prompt \| --stdin] \| show [--json] \| remove <kind> <name> [--force]` | Manage multi-item local catalog overlays in `~/.agent-env/catalog.json` (`kind`: `profile`, `persona`/`specialist`, `skill`, `plugin`, `machine-skill`/`global-skill`, `machine-plugin`/`global-plugin`, `machine-tool`/`global-tool`) |
 | `agent-env skill list [--json] \| show <name> [--json] \| install\|remove ...` | List/inspect catalog skills or manage external Git skills |
 | `agent-env plugin install\|remove ...` | Manage repo-scoped Claude plugins or Antigravity packages (shared or `--local`) |
+| `agent-env mcp list [--json] \| add <name> (--url <url> \| -- <command>) \| remove <name>` | Manage project MCP servers for every selected agent |
 | `agent-env recover` | Recover an interrupted repository file transaction |
 | `agent-env machine apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-refresh] [--preview] [--no-tools \| --upgrade-tools]` | Update and reconcile your machine environment (alias: `global`; `--dry-run` previews changes) |
 | `agent-env machine info [--live] [--json]` | Inspect machine tools, skill receipts, declared plugins, and optional native inventory |
@@ -60,6 +61,38 @@ agent-env plugin remove <id> [--agent claude|antigravity] [--local]
 ```
 
 Codex project-scoped plugins are rejected rather than silently installed globally; use `agent-env skill install` for portable skills. When `gortex` is on `PATH`, mutating repository commands also request `gortex track <repo>` (pass `--no-hooks` to skip; Gortex failures warn without undoing applied files).
+
+### Project MCP servers
+
+Declare a server once, and AgentEnv writes it in each selected agent's own format:
+
+```sh
+agent-env mcp add playwright -- npx -y @playwright/mcp@latest
+agent-env mcp add db --env-var DATABASE_URL -- npx -y @example/db-mcp
+agent-env mcp add github --url https://api.githubcopilot.com/mcp/ --bearer-env GITHUB_TOKEN
+agent-env mcp list
+agent-env mcp remove playwright
+```
+
+| Agent | File | Reads environment variables |
+| --- | --- | --- |
+| Claude Code, Copilot CLI | `.mcp.json` | Yes |
+| Codex | `.codex/config.toml` (trusted projects only) | Yes |
+| Cursor | `.cursor/mcp.json` | Yes |
+| Antigravity | `.agents/mcp_config.json` | No |
+
+- **Secrets stay out of Git.** Name the variable (`--env-var`, `--bearer-env`, `--header-env HEADER=VAR`) and each person sets it in their own environment. `--env` and `--header` take fixed, non-secret values; values that look like secrets are rejected. A server that needs a variable is not written for Antigravity, whose config cannot reference one.
+- **Your own entries are kept.** AgentEnv manages only the servers you add with it. It stops if an entry with the same name but different content already exists, or if a managed entry was edited by hand. JSON files must not contain comments, and are reformatted when a server is added or removed; TOML formatting and comments are kept.
+- **Repository-wide only.** Servers are declared in `.agents/env.json` and written at the repo root. Use each agent's own `mcp add` command for personal servers.
+- AgentEnv never starts a server. Your agent asks for approval, or for the project to be trusted, as usual. Copilot's cloud agent on github.com takes its MCP servers from the repository settings instead.
+
+### Cursor and Copilot
+
+Both are opt-in: repositories and machines set up without `--harnesses` keep configuring Claude Code, Codex and Antigravity only. `--harnesses all` selects all five.
+
+- **Cursor** gets `.cursor/agents/` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` gives it the shared skills in `~/.agents/skills/` but no global instructions, because Cursor keeps those in its settings.
+- **Copilot** gets `.github/agents/*.agent.md` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` adds a marked block to `~/.copilot/copilot-instructions.md`.
+- Neither supports repo-scoped plugins through AgentEnv.
 
 ### Runtime `~/.agent-env/catalog.json` overlay
 
@@ -130,11 +163,14 @@ repo/
     skills/ library/ agents/ plugins/
   .claude/agents/ .claude/skills/
   .codex/agents/
+  .cursor/agents/ .github/agents/          # When Cursor or Copilot is selected
+  .mcp.json .codex/config.toml .cursor/mcp.json .agents/mcp_config.json
+                             # Only the MCP servers you add
 ```
 
 - **Shared files** are committed; **local files** (`--local`) live under `.agents/.local/` with git-ignored `agent-env-local-*` aliases in `.git/info/exclude`.
 - **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten. Missing declarations with existing locks fail safely instead of pruning.
-- **Global files** live under `~/.agent-env/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-env` (plus `~/.local/bin/agent-env.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md`.
+- **Global files** live under `~/.agent-env/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-env` (plus `~/.local/bin/agent-env.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.copilot/copilot-instructions.md`.
 
 ---
 

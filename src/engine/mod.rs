@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod git_exclude;
 pub mod global;
+pub mod mcp;
 pub mod model;
 pub mod plugins;
 pub mod project;

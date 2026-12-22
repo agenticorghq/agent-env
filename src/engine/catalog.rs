@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::engine::model::{
-    Catalog, NativePlugin, OverlayMeta, ProfileSpec, Skill, SpecialistSpec, assert_no_control_chars,
-    assert_single_line_safe, expand, is_all_harnesses, is_valid_formula, normalize_harnesses,
+    ALL_HARNESSES, Catalog, NativePlugin, OverlayMeta, ProfileSpec, Skill, SpecialistSpec, assert_no_control_chars,
+    assert_single_line_safe, expand, is_default_harnesses, is_valid_formula, normalize_harnesses,
     validate_id, validate_plugin, validate_skill,
 };
 use crate::shell::error::ShellError;
@@ -450,7 +450,7 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
         if let Some(h_val) = g_obj.get("harnesses") {
             let arr = h_val.as_array().ok_or_else(|| {
                 ShellError::runtime(
-                    "Harnesses must be a non-empty array of: claude, codex, antigravity",
+                    format!("Harnesses must be a non-empty array of: {}", ALL_HARNESSES.join(", ")),
                 )
             })?;
             let raw_list: Result<Vec<String>, ShellError> = arr
@@ -458,13 +458,14 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
                 .map(|v| {
                     v.as_str().map(|s| s.to_string()).ok_or_else(|| {
                         ShellError::runtime(format!(
-                            "Invalid harness '{v}'; expected one of: claude, codex, antigravity"
+                            "Invalid harness '{v}'; expected one of: {}",
+                                ALL_HARNESSES.join(", ")
                         ))
                     })
                 })
                 .collect();
             let normalized = normalize_harnesses(&raw_list?)?;
-            if is_all_harnesses(Some(&normalized)) {
+            if is_default_harnesses(Some(&normalized)) {
                 merged.global.harnesses = None;
             } else {
                 merged.global.harnesses = Some(normalized);
@@ -618,7 +619,7 @@ fn prune_overlay(overlay: &Map<String, Value>) -> Option<Value> {
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect();
-            if !list.is_empty() && !is_all_harnesses(Some(&list)) {
+            if !list.is_empty() && !is_default_harnesses(Some(&list)) {
                 g.insert(
                     "harnesses".to_string(),
                     Value::Array(list.into_iter().map(Value::String).collect()),
@@ -1176,7 +1177,7 @@ pub fn apply_catalog_patch(
                 if let Some(h_val) = g_patch.get("harnesses") {
                     let arr = h_val.as_array().ok_or_else(|| {
                         ShellError::runtime(
-                            "Harnesses must be a non-empty array of: claude, codex, antigravity",
+                            format!("Harnesses must be a non-empty array of: {}", ALL_HARNESSES.join(", ")),
                         )
                     })?;
                     let raw_list: Result<Vec<String>, ShellError> = arr
@@ -1184,13 +1185,14 @@ pub fn apply_catalog_patch(
                         .map(|v| {
                             v.as_str().map(|s| s.to_string()).ok_or_else(|| {
                                 ShellError::runtime(format!(
-                                    "Invalid harness '{v}'; expected one of: claude, codex, antigravity"
+                                    "Invalid harness '{v}'; expected one of: {}",
+                                ALL_HARNESSES.join(", ")
                                 ))
                             })
                         })
                         .collect();
                     let normalized = normalize_harnesses(&raw_list?)?;
-                    if is_all_harnesses(Some(&normalized)) {
+                    if is_default_harnesses(Some(&normalized)) {
                         g_bucket.remove("harnesses");
                     } else {
                         g_bucket.insert(
@@ -1292,7 +1294,7 @@ pub fn set_global_harnesses(
                 .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .unwrap();
-            if is_all_harnesses(Some(&normalized)) {
+            if is_default_harnesses(Some(&normalized)) {
                 g.remove("harnesses");
             } else {
                 g.insert(

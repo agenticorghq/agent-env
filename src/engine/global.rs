@@ -9,7 +9,7 @@ use toml_edit::DocumentMut;
 
 use crate::engine::catalog::CATALOG_OVERLAY_PATH;
 use crate::engine::model::{
-    ALL_HARNESSES, Catalog, GlobalRecipe, NativePlugin, active_harness_set, is_all_harnesses,
+    DEFAULT_HARNESSES, Catalog, GlobalRecipe, NativePlugin, active_harness_set, is_default_harnesses,
     normalize_harnesses, stable_key, validate_global_recipe,
 };
 use crate::engine::plugins::{
@@ -82,11 +82,20 @@ pub fn detect_installed_harnesses(root: &Path) -> Vec<String> {
     {
         detected.push("antigravity".to_string());
     }
+    if available("cursor")
+        || available("cursor-agent")
+        || lstat(&root.join(".cursor")).ok().flatten().is_some()
+    {
+        detected.push("cursor".to_string());
+    }
+    if available("copilot") || lstat(&root.join(".copilot")).ok().flatten().is_some() {
+        detected.push("copilot".to_string());
+    }
     detected
 }
 
 pub fn desired_global(catalog: &Catalog) -> Result<GlobalRecipe, ShellError> {
-    let harnesses = if is_all_harnesses(catalog.global.harnesses.as_deref()) {
+    let harnesses = if is_default_harnesses(catalog.global.harnesses.as_deref()) {
         None
     } else {
         Some(normalize_harnesses(
@@ -566,7 +575,7 @@ pub fn inspect_global(
         harnesses: want
             .harnesses
             .clone()
-            .unwrap_or_else(|| ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect()),
+            .unwrap_or_else(|| DEFAULT_HARNESSES.iter().map(|h| (*h).to_string()).collect()),
         detected_harnesses: detect_installed_harnesses(root),
         tools_skipped: t.tools_skipped == Some(true),
         tools: tools_rows,
