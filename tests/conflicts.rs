@@ -1289,6 +1289,80 @@ fn a_kept_file_where_an_update_has_a_folder_can_stay_or_be_handed_back() {
 }
 
 #[test]
+fn a_folder_or_link_of_the_users_can_stand_where_an_update_has_a_folder() {
+    let with = |extra: &str| {
+        let mut cat = offline_catalog();
+        let files = cat.skills.get_mut("architecture-rules").unwrap().files.as_mut().unwrap();
+        files.insert(extra.to_string(), "Text\n".to_string());
+        cat
+    };
+    let (folder, file, plain) = (with("refs/a.md"), with("refs"), offline_catalog());
+    let refs = ".agents/skills/architecture-rules/refs";
+    let update_with = |root: &Path, keep: Option<&[&str]>, overwrite: Option<&[&str]>| {
+        let options = ApplyProjectOptions {
+            update: true,
+            resolution: flags(root, keep, overwrite).resolution,
+            ..Default::default()
+        };
+        apply_project(root, &folder, options, &mut Sources::default())
+    };
+    let (inner, mine) = (format!("{refs}/a.md"), format!("{refs}/mine.md"));
+
+    // The managed file became a folder, and the new version has a folder there as well.
+    for case in ["overwrite", "overwrite by name", "keep", "kept before"] {
+        let tmp = repo();
+        let root = tmp.path();
+        install(root, &file, "rust-backend");
+        fs::remove_file(root.join(refs)).unwrap();
+        write(root, &mine, "Mine\n");
+        match case {
+            "overwrite" => drop(update_with(root, None, Some(&[])).unwrap()),
+            "overwrite by name" => drop(update_with(root, None, Some(&[refs])).unwrap()),
+            "keep" => drop(update_with(root, Some(&[]), None).unwrap()),
+            _ => {
+                apply_with(root, &file, Some(&[]), None).unwrap();
+                update_with(root, None, None).unwrap();
+            }
+        }
+        assert_eq!(read(root, &inner), "Text\n", "{case}");
+        assert_clean(root, &folder);
+        if case.starts_with("ke") {
+            assert_eq!(read(root, &mine), "Mine\n", "{case}");
+            apply_with(root, &folder, None, Some(&[refs])).unwrap();
+        }
+        assert!(!root.join(&mine).exists(), "{case}");
+        assert_eq!(fs::read_to_string(saved_copy(root, &mine)).unwrap(), "Mine\n");
+        assert_clean(root, &folder);
+    }
+
+    // A link, in place of a managed file or in addition to them.
+    for managed in [true, false] {
+        for keep in [true, false] {
+            let tmp = repo();
+            let root = tmp.path();
+            install(root, if managed { &file } else { &plain }, "rust-backend");
+            write(root, "docs/a.md", "Docs\n");
+            if managed {
+                fs::remove_file(root.join(refs)).unwrap();
+            }
+            symlink("../../../docs", root.join(refs)).unwrap();
+            assert!(update_with(root, None, None).err().unwrap().to_string().contains(&format!("{refs} (")));
+            let all: Option<&[&str]> = Some(&[]);
+            update_with(root, all.filter(|_| keep), all.filter(|_| !keep)).unwrap();
+            assert_clean(root, &folder);
+            if keep {
+                update_with(root, None, None).unwrap();
+                assert_eq!(read(root, &inner), "Docs\n");
+                apply_with(root, &folder, None, Some(&[refs])).unwrap();
+            }
+            assert_eq!(read(root, &inner), "Text\n");
+            assert_eq!(read(root, "docs/a.md"), "Docs\n", "a link is never followed");
+            assert_clean(root, &folder);
+        }
+    }
+}
+
+#[test]
 fn a_rolled_back_change_keeps_its_advice() {
     let tmp = repo();
     write(tmp.path(), ".claude", "Mine\n");
@@ -1393,4 +1467,16 @@ fn root_personas_do_not_mention_a_dot() {
         assert!(!text.contains("Component: .") && !text.contains("for .\n"), "{text}");
         assert!(text.contains("verification for the whole repository."), "{text}");
     }
+}
+
+#[test]
+fn a_broken_block_in_the_home_directory_is_named_as_such() {
+    let home = TempDir::new().unwrap();
+    let args = ["machine", "apply", "--no-tools", "--no-refresh"];
+    cli(home.path(), home.path(), &args).success();
+    let text = read(home.path(), ".claude/CLAUDE.md");
+    write(home.path(), ".claude/CLAUDE.md", &format!("{text}{text}"));
+    cli(home.path(), home.path(), &args)
+        .failure()
+        .stderr(predicate::str::contains("instruction block: ~/.claude/CLAUDE.md"));
 }

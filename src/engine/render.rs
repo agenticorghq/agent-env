@@ -19,8 +19,9 @@ use crate::engine::sources::Sources;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, fingerprint, link_snap, lstat, parse_json_file,
-    safe_path, same_snap, sha256_hex, snap_bytes, snap_text, snapshot, validate_relative,
+    safe_path, same_path, same_snap, sha256_hex, snap_bytes, snap_text, snapshot, validate_relative,
 };
+use crate::shell::paths::home_dir;
 
 pub const BEGIN_MARKER: &str = "<!-- agent-env:begin -->";
 pub const END_MARKER: &str = "<!-- agent-env:end -->";
@@ -328,6 +329,12 @@ pub fn in_file(err: ShellError, path: &str) -> ShellError {
     }
 }
 
+/// A managed path as messages show it: relative to the repository, or to `~` for the home directory.
+fn shown_path(root: &Path, path: &str) -> String {
+    let is_home = home_dir().is_ok_and(|home| same_path(&home, root));
+    if is_home { format!("~/{path}") } else { path.to_string() }
+}
+
 /// The hash that a receipt of this kind would record for the given content.
 pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, ShellError> {
     match content {
@@ -342,7 +349,7 @@ pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, S
 }
 
 pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
-    receipt_hash(&snapshot(root, p)?, r).map_err(|e| in_file(e, p))
+    receipt_hash(&snapshot(root, p)?, r).map_err(|e| in_file(e, &shown_path(root, p)))
 }
 
 fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -1150,6 +1157,9 @@ pub fn reconcile_with(
                 out.observations.insert(p.clone(), entry.clone());
                 (entry, false)
             }
+            // The new version has a folder here too. The old file is gone, and what is inside is
+            // settled file by file.
+            OnDisk::Directory if wanted.is_none() && folder_member(desired, &p).is_some() => continue,
             OnDisk::Directory => (None, true),
         };
 
@@ -1182,7 +1192,7 @@ pub fn reconcile_with(
             String::new()
         };
         let existing_block = block_range(&original)
-            .map_err(|e| in_file(e, &if global { format!("~/{p}") } else { p.clone() }))?;
+            .map_err(|e| in_file(e, &shown_path(root, &p)))?;
         let next = match wanted {
             Some(w) if is_block => Some(snap_text(&Some(w.value.clone()))?),
             _ => None,

@@ -896,7 +896,7 @@ fn merged_files(
             } else if conflicted {
                 return Err(unresolved(
                     path,
-                    "This file has your own changes in it. Resolve its conflict markers, or add `--overwrite` with this path to take AgentEnv's version",
+                    "This file may have your own changes in it. Resolve its conflict markers, or add `--overwrite` with this path to take AgentEnv's version",
                 ));
             }
         }
