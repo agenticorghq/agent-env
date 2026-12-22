@@ -162,6 +162,10 @@ impl Resolution {
         self.names(&self.keep, path)
     }
 
+    pub fn overwrites_by_name(&self, path: &str) -> bool {
+        self.names(&self.overwrite, path)
+    }
+
     /// Whether the user named this path, as opposed to selecting everything.
     fn names(&self, list: &Option<Vec<String>>, path: &str) -> bool {
         list.iter().flatten().any(|s| covers(s, path))
@@ -238,7 +242,7 @@ pub fn mark_kept(
         let decision = resolution.decide(path);
         receipt.kept = match decision {
             Decision::Keep => Some(true),
-            Decision::Overwrite if was_kept && !resolution.names(&resolution.overwrite, path) => {
+            Decision::Overwrite if was_kept && !resolution.overwrites_by_name(path) => {
                 Some(true)
             }
             Decision::Overwrite => None,

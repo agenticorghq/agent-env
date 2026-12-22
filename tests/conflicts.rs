@@ -1480,6 +1480,128 @@ fn every_kind_of_skill_treats_links_and_folders_inside_it_the_same_way() {
     }
 }
 
+/// The catalog with these extra files in the rules skill.
+fn with_files(extra: &[&str]) -> Catalog {
+    let mut cat = offline_catalog();
+    let files = cat.skills.get_mut("architecture-rules").unwrap().files.as_mut().unwrap();
+    files.extend(extra.iter().map(|p| (p.to_string(), "Text\n".to_string())));
+    cat
+}
+
+fn update_all(root: &Path, cat: &Catalog, keep: bool) -> Result<ApplyOutput, ShellError> {
+    let all: Option<&[&str]> = Some(&[]);
+    let options = ApplyProjectOptions {
+        update: true,
+        resolution: flags(root, all.filter(|_| keep), all.filter(|_| !keep)).resolution,
+        ..Default::default()
+    };
+    apply_project(root, cat, options, &mut Sources::default())
+}
+
+#[test]
+fn returning_to_an_earlier_version_restores_the_whole_skill_around_a_kept_file() {
+    let base = ".agents/skills/architecture-rules";
+    // A kept file that the version in between does not have.
+    let tmp = repo();
+    let root = tmp.path();
+    let (one, two) = (with_files(&["notes.md"]), offline_catalog());
+    install(root, &one, "rust-backend");
+    edit(root, &format!("{base}/notes.md"));
+    apply_with(root, &one, Some(&[]), None).unwrap();
+    update(root, &two).unwrap();
+    update(root, &one).unwrap();
+    assert!(root.join(RULES).exists());
+    assert!(read(root, &format!("{base}/notes.md")).contains("My own line."));
+    assert_clean(root, &one);
+
+    // A kept folder where the version in between has a file.
+    let tmp = repo();
+    let root = tmp.path();
+    let (one, two) = (with_files(&["refs/same.md"]), with_files(&["refs"]));
+    install(root, &one, "rust-backend");
+    write(root, &format!("{base}/refs/mine.md"), "Mine\n");
+    update_all(root, &two, true).unwrap();
+    assert_clean(root, &two);
+    update_all(root, &one, true).unwrap();
+    assert!(root.join(RULES).exists());
+    assert_eq!(read(root, &format!("{base}/refs/same.md")), "Text\n");
+    assert_eq!(read(root, &format!("{base}/refs/mine.md")), "Mine\n");
+    assert_clean(root, &one);
+}
+
+#[test]
+fn folders_inside_each_other_move_away_together() {
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &with_files(&["refs/a.md"]), "rust-backend");
+    let refs = ".agents/skills/architecture-rules/refs";
+    fs::remove_file(root.join(refs).join("a.md")).unwrap();
+    let mine = format!("{refs}/a.md/own.md");
+    write(root, &mine, "Mine\n");
+    let new = with_files(&["refs"]);
+    update_all(root, &new, false).unwrap();
+    assert_eq!(read(root, refs), "Text\n");
+    assert_eq!(fs::read_to_string(saved_copy(root, &mine)).unwrap(), "Mine\n");
+    assert_clean(root, &new);
+}
+
+#[test]
+fn rebuild_lock_never_accepts_markers_in_a_file_that_was_kept() {
+    let (tmp, old, _) = updated_on_other();
+    let root = tmp.path();
+    write(root, PROTOCOL, &read(root, PROTOCOL).replace("Body for", "My body for"));
+    apply_with(root, &old, Some(&[]), None).unwrap();
+    install_at(root, &old, "react", "apps/web");
+    commit(root, "kept");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    assert!(read(root, PROTOCOL).contains("<<<<<<<"));
+
+    let rebuild_over = |paths: &[&str]| {
+        let options = ApplyProjectOptions {
+            rebuild_lock: true,
+            resolution: flags(root, None, Some(paths)).resolution,
+            ..Default::default()
+        };
+        apply_project(root, &old, options, &mut Sources::default())
+    };
+    let err = rebuild_over(&[]).err().unwrap();
+    assert!(err.to_string().contains(&format!("Unresolved merge conflict in {PROTOCOL}")), "{err}");
+    rebuild_over(&[PROTOCOL]).unwrap();
+    assert!(read(root, PROTOCOL).contains("Version two."));
+    assert_clean(root, &old);
+
+    // The earlier choice does not come back when the rebuild runs once more.
+    rebuild(root, &old, &mut Sources::default()).unwrap();
+    assert!(!read(root, SHARED_LOCK).contains("\"kept\""));
+    edit(root, PROTOCOL);
+    let err = rebuild(root, &old, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{PROTOCOL} (edited)")), "{err}");
+}
+
+#[test]
+fn rebuild_lock_owns_a_file_that_replaced_a_folder_on_one_branch() {
+    let (one, two) = (with_files(&["refs/a.md"]), with_files(&["refs"]));
+    let refs = ".agents/skills/architecture-rules/refs";
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &one, "rust-backend");
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    update(root, &two).unwrap();
+    commit(root, "update");
+    git(root, &["checkout", "-q", "main"]);
+    install_at(root, &one, "react", "apps/web");
+    commit(root, "app");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    rebuild(root, &one, &mut Sources::default()).unwrap();
+    assert_eq!(read(root, refs), "Text\n");
+    assert_clean(root, &one);
+    update(root, &one).unwrap();
+    assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+    remove_project_profile(root, &one, "rust-backend", ".", true, &mut Sources::default()).unwrap();
+    assert!(!root.join(".agents/skills/architecture-rules").exists());
+}
+
 #[test]
 fn a_rolled_back_change_keeps_its_advice() {
     let tmp = repo();

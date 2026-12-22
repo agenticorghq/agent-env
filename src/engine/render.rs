@@ -514,8 +514,13 @@ fn compile_bundle(
         .iter()
         .filter(|(_, r)| r.bundle.as_deref() == Some(group.as_str()))
         .collect();
+    // Without its main file, what is left of a bundle is not the whole of it.
+    let main_file = match spec {
+        BundleSpec::Skill(_) => "/SKILL.md",
+        BundleSpec::Plugin(_) => "/plugin.json",
+    };
 
-    if prior.schema == 2 && !old.is_empty() {
+    if prior.schema == 2 && old.iter().any(|(p, _)| p.ends_with(main_file)) {
         let mut all_match = true;
         for (p, r) in &old {
             if !r.is_kept() && unchanged(root, p, r)? != Some(true) {
@@ -1113,7 +1118,8 @@ fn kept_receipt(
             created: prev.and_then(|r| r.created),
             kept: None,
         },
-        (None, Some(prev)) => prev.clone(),
+        // No longer part of its bundle, which must not look cached because of this one file.
+        (None, Some(prev)) => Receipt { bundle: None, ..prev.clone() },
         (None, None) => return Ok(None),
     };
     receipt.kept = Some(true);
@@ -1442,6 +1448,7 @@ pub fn reconcile_with(
     out.observations.retain(|p, _| stays(p));
     out.conflicts.retain(|c| stays(&c.path));
     out.replaced.retain(|p| stays(p));
+    out.moved_directories.retain(|p| stays(p));
     // A kept file where the new version has a folder keeps that folder's files out. Its record joins
     // their bundle, so that handing the file back fetches them.
     for p in &out.kept {

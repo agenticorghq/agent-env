@@ -641,6 +641,17 @@ fn origin(root: &Path, side: &Side, path: &str, is_block: bool) -> Result<Origin
     if content.is_none() {
         return Ok(Origin::Generated);
     }
+    if !side.tree.entries.contains_key(path) {
+        // A folder in place of the file is AgentEnv's when everything in it is.
+        let folder = format!("{path}/");
+        for inner in side.tree.entries.keys().filter(|p| p.starts_with(&folder)) {
+            let recorded = side.lock.files.get(inner).is_some_and(|r| r.owned && !r.is_kept());
+            if !recorded || origin(root, side, inner, false)? != Origin::Generated {
+                return Ok(Origin::Unmanaged);
+            }
+        }
+        return Ok(Origin::Generated);
+    }
     match side.lock.files.get(path) {
         Some(r) => Ok(match receipt_hash(&content, r) {
             Ok(Some(hash)) if hash == r.hash => Origin::Generated,
@@ -850,11 +861,20 @@ fn merged_files(
 ) -> Result<BTreeMap<String, Receipt>, ShellError> {
     let sides: Vec<&Side> = std::iter::once(&merge.ours).chain(&merge.theirs).collect();
     let sources: Vec<&Side> = merge.applied.iter().chain(sides.iter().copied()).collect();
+    // After an earlier rebuild, only its own record says what the user keeps.
+    let rebuilt = merge
+        .applied
+        .as_ref()
+        .filter(|a| sides.iter().all(|s| s.lock.integrity != a.lock.integrity));
     let mut files: BTreeMap<String, Receipt> = BTreeMap::new();
     let paths: BTreeSet<&String> = sources.iter().flat_map(|s| s.lock.files.keys()).collect();
     for path in paths {
         let records: Vec<&Receipt> = sources.iter().filter_map(|s| s.lock.files.get(path)).collect();
         let is_block = records[0].kind == "block";
+        let is_kept = |r: &Receipt| match rebuilt {
+            Some(a) => a.lock.files.get(path).is_some_and(Receipt::is_kept),
+            None => r.is_kept(),
+        };
         let text = match on_disk(root, path)? {
             OnDisk::Entry(entry @ Some(SnapshotEntry::File { .. })) => snap_text(&entry)?,
             _ => String::new(),
@@ -864,7 +884,7 @@ fn merged_files(
         if !conflicted {
             for r in &records {
                 let state = unchanged(root, path, r)?;
-                if state != Some(false) || r.is_kept() {
+                if state != Some(false) || is_kept(r) {
                     chosen = Some(*r);
                     break;
                 }
@@ -880,7 +900,7 @@ fn merged_files(
             // Both sides hold what AgentEnv wrote there, so what Git made of it has no edit in it.
             let generated = !origins.is_empty()
                 && origins.iter().all(|o| *o == Origin::Generated)
-                && !records.iter().any(|r| r.is_kept())
+                && !records.iter().any(|r| is_kept(r))
                 && combined_by_git(root, merge, path, is_block)?;
             if conflicted && resolution.keeps_by_name(path) {
                 return Err(unresolved(path, "Resolve its conflict markers before keeping it"));
@@ -889,7 +909,11 @@ fn merged_files(
                 regenerate.insert(path.clone(), Some(settle_instructions(path, &text)?));
             } else if generated {
                 regenerate.insert(path.clone(), None);
-            } else if conflicted && resolution.decide(path) == Decision::Overwrite {
+            } else if conflicted
+                && resolution.decide(path) == Decision::Overwrite
+                // As everywhere, a file that was kept has to be named.
+                && (resolution.overwrites_by_name(path) || !records.iter().any(|r| is_kept(r)))
+            {
                 if is_block {
                     regenerate.insert(path.clone(), Some(settle_instructions(path, &text)?));
                 }
@@ -901,6 +925,7 @@ fn merged_files(
             }
         }
         let mut receipt = chosen.unwrap_or(records[0]).clone();
+        receipt.kept = is_kept(&receipt).then_some(true);
         let was_there = origins.contains(&Origin::Unmanaged);
         receipt.owned = !was_there && records.iter().any(|r| r.owned);
         if is_block {
