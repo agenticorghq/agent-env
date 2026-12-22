@@ -6,9 +6,10 @@ use crate::engine::project::{
     ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, inspect_project,
     read_project, set_project_harnesses, shadow_warning, shadowed_skills,
 };
+use crate::engine::shared_catalog::{describe, explain_missing};
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_active_catalog, print_apply_output, require_git_root};
+use crate::features::{load_repo_catalog, load_saved_repo_catalog, print_apply_output, require_git_root};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{recover, with_lock};
@@ -61,9 +62,9 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
         );
     }
     let root = require_git_root()?;
-    let catalog = load_active_catalog()?;
 
     if args.check || args.validate {
+        let catalog = load_saved_repo_catalog(&root)?;
         let res = check_project(&root, &catalog, args.validate)?;
         let shadowed = shadowed_skills(&root, &catalog)?;
         if args.validate {
@@ -98,6 +99,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
     }
 
     let mut sources = Sources::default();
+    let catalog = load_repo_catalog(&root, &mut sources)?;
     let out = if let Some(ref raw_h) = args.harnesses {
         let parsed = parse_harness_list(raw_h)?;
         set_project_harnesses(
@@ -128,8 +130,8 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
 
 pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
-    let catalog = load_active_catalog()?;
     let mut sources = Sources::default();
+    let catalog = load_repo_catalog(&root, &mut sources)?;
     let out = apply_project_with_hooks(
         &root,
         &catalog,
@@ -140,7 +142,8 @@ pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), C
             ..Default::default()
         },
         &mut sources,
-    )?;
+    )
+    .map_err(|e| explain_missing(&catalog, e))?;
     print_apply_output(ctx, &out)?;
     let declared = read_project(&root)?;
     let mut skills = declared.shared.skills.iter().chain(&declared.local.skills);
@@ -152,7 +155,7 @@ pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), C
 
 pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
-    let catalog = load_active_catalog()?;
+    let catalog = load_saved_repo_catalog(&root)?;
     let data = inspect_project(&root, &catalog, args.live)?;
     if ctx.json {
         ctx.write_json(&data)?;
@@ -164,6 +167,9 @@ pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliEr
     }
     ctx.println_out(&format!("AgentEnv repository: {}", data.root))?;
     ctx.println_out(&format!("harnesses: {}", data.harnesses.join(", ")))?;
+    if let Some(pin) = &data.shared_catalog {
+        ctx.println_out(&format!("shared catalog: {}", describe(pin)))?;
+    }
     for p in &data.profiles {
         let label = if p.profiles.is_empty() {
             "external skills".to_string()

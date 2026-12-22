@@ -42,14 +42,17 @@ fn is_catalog_name(source: &str) -> bool {
     !source.contains(['/', ':'])
 }
 
-struct ResolvedSource {
-    repo: String,
-    revision: String,
-    git_ref: Option<String>,
-    path: Option<String>,
+pub(crate) struct ResolvedSource {
+    pub repo: String,
+    pub revision: String,
+    pub git_ref: Option<String>,
+    pub path: Option<String>,
 }
 
-fn resolve_source(req: &SkillRequest<'_>, sources: &Sources) -> Result<ResolvedSource, ShellError> {
+pub(crate) fn resolve_source(
+    req: &SkillRequest<'_>,
+    sources: &Sources,
+) -> Result<ResolvedSource, ShellError> {
     let parsed = parse_source_request(req.source)?;
     let resolver = sources.url_resolver();
     if let Some(tree) = &parsed.tree {
@@ -250,12 +253,13 @@ pub fn install_skill(
 ) -> Result<ApplyOutput, ShellError> {
     let path = validate_component(args.path)?;
     let cur = read_project(root)?;
-    let resolved = resolve_skill_request(&args.request, catalog, sources)?;
+    let scope_catalog = catalog.for_scope(args.local);
+    let resolved = resolve_skill_request(&args.request, scope_catalog, sources)?;
     let (name, git, default_policy) = match resolved {
         ResolvedSkill::Git { name, git } => (name, Some(git), "auto"),
         ResolvedSkill::Catalog { name } => {
             // Asking for a private skill by name means it should be discoverable.
-            let policy = match catalog.skills[&name].policy.as_str() {
+            let policy = match scope_catalog.skills[&name].policy.as_str() {
                 "manual" => "manual",
                 _ => "auto",
             };
@@ -549,6 +553,7 @@ fn plan_repo(
             continue;
         }
         let scope = if local { "local" } else { "shared" };
+        let catalog = catalog.for_scope(local);
         let recipe = resolve_recipe(catalog, manifest, lock, local, false, None)?;
         for skill in selected {
             seen.insert(skill.name.clone());

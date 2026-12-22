@@ -23,13 +23,14 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | Command | Effect |
 | --- | --- |
 | `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, `cursor`, `copilot`, or `all`; default: the first three; `--check` exits `0/1/2`) |
-| `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agent-env/catalog.json`) |
+| `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + the repo's shared catalog, or `~/.agent-env/catalog.json` when it has none) |
 | `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
 | `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
 | `agent-env profile create [name] [--prompt \| --stdin \| flags] [--replace]` | Create/enrich a local profile (or print agent-ready interview prompt) |
 | `agent-env profile install <name> [--path <dir>] [--harnesses <list>] [--no-hooks]` / `profile remove <name> [--path <dir>] [--no-hooks]` | Persist and immediately reconcile or remove a profile |
 | `agent-env persona list [--json] \| show <name> [--json] \| create [name] [--prompt \| --stdin \| flags] [--replace]` | List, inspect, or create/enrich local personas (`alias: specialist`) |
 | `agent-env catalog create [--prompt \| --stdin] \| show [--json] \| remove <kind> <name> [--force]` | Manage multi-item local catalog overlays in `~/.agent-env/catalog.json` (`kind`: `profile`, `persona`/`specialist`, `skill`, `plugin`, `machine-skill`/`global-skill`, `machine-plugin`/`global-plugin`, `machine-tool`/`global-tool`) |
+| `agent-env catalog use <owner/repo\|url> [--source-path <dir>] [--ref <branch\|tag> \| --revision <sha>] [--dry-run]` / `catalog update` / `catalog unuse` / `catalog show --shared` | Pin, move, drop or print this repository's [shared catalog](#shared-team-catalogs) |
 | `agent-env skill list [--json] \| show <name> [--json]` | List or inspect catalog skills |
 | `agent-env skill install <name\|owner/repo\|url> [--skill <name>] [--ref <branch\|tag>] [--list]` / `skill remove <name>` | Install one skill from the catalog or any Git repository, or remove it |
 | `agent-env skill outdated [names] [--check] [--json]` / `skill update [names] [--dry-run]` | Show or apply newer versions of installed skills (`--check` exits `0/1/2`) |
@@ -197,6 +198,45 @@ agent-env catalog remove <profile|persona|specialist|skill|plugin|machine-skill|
 - `agent-env profile list` marks new profiles `(custom)` and enriched built-ins `(extended)`.
 - To bake defaults into the distributed binary itself, edit [`catalog/agent-env.yml`](../catalog/agent-env.yml) (and built-in skill files under `catalog/skills/<name>/SKILL.md`), cut a SemVer release via **Actions → Cut Release** (or run `node --experimental-strip-types scripts/bump-version.ts patch` and push `vX.Y.Z`; see [docs/releasing.md](releasing.md)), and run `agent-env machine apply`.
 
+### Shared team catalogs
+
+Profiles in `~/.agent-env/catalog.json` exist only on your machine. A teammate can apply a repository that uses them, but not update it. To share them, put the catalog in a Git repository and pin it:
+
+```sh
+agent-env catalog show --json > catalog.json     # In the catalog repository; commit and push it
+agent-env catalog use acme/agent-catalog         # In each project; then commit .agents/
+agent-env catalog update                         # Later: move to the newest version
+```
+
+`use` accepts the same sources as `skill install`, private ones included. `--source-path tools/agents` selects a folder, so a catalog can also live inside a larger repository, or in the project itself once it is pushed. `--ref` follows a branch or tag, and `--revision` stays on one commit.
+
+The file has the same format as `~/.agent-env/catalog.json`, with one addition: a skill can be a folder next to `catalog.json` instead of text inside it.
+
+```json
+{
+  "schema": 1,
+  "skills": { "billing-rules": { "policy": "auto", "path": "skills/billing-rules" } },
+  "profiles": {
+    "my-saas": { "description": "Our stack", "extends": ["rust-backend"], "skills": ["billing-rules"] }
+  }
+}
+```
+
+- **What is saved.** The pin is in `.agents/env.json`, and the catalog itself in `.agents/catalog.json`. Changes show up in pull requests, and listing, installing and updating need no access to the catalog's repository. Skills that come from Git, including those in folders, still do when they are first installed.
+- **What changes when.** `agent-env update` keeps the pin. `catalog use` and `catalog update` also refresh every installed profile, and stop without changing anything if the new version lacks one of them.
+- **Your personal catalog** is not used for shared declarations in such a repository, so nobody can commit something that teammates cannot reproduce. It still works for `--local` skills.
+- **Machine setup is out of reach.** A `global` section in a shared catalog is ignored.
+- **Do not edit `.agents/catalog.json`.** An edited copy is never used. Change the source, then run `catalog update`.
+- **Dropping it.** `catalog unuse` keeps installed profiles as they are locked, but they can no longer be updated.
+
+### Monorepos
+
+`--path` installs a profile or skill for one component. Its instructions go to that component, and its skills to `.agents/skills/` (and `.claude/skills/`) at the repository root. Claude Code, Codex and Antigravity all search from the folder they start in up to the root, so they find these skills from the root and from any component. The component's `AGENTS.md` names the ones that are meant for it.
+
+- **Different versions.** If components need different versions of a skill, each keeps its own copy in its folder until they match again. A version installed for the root stays at the root.
+- **Existing monorepos** keep one copy per component until you run `agent-env update`, which moves them. `apply` never does.
+- **Upgrade everyone first.** AgentEnv v0.2.0 and older refuse a repository that has moved its skills or pins a shared catalog.
+
 ### Persona model and tools
 
 By default a persona uses the session's model and tools. To change that, set values per agent, using that agent's own names:
@@ -244,6 +284,7 @@ repo/
   .agents/
     env.json                 # Commit: shared declarations
     env.lock.json            # Commit: resolved recipe + integrity digest
+    catalog.json             # Commit: copy of the shared catalog, when one is pinned
     env.local.json           # Ignored: personal declarations (--local)
     .local/                  # Ignored: personal skill/plugin payloads
     .state/                  # Ignored: locks, native receipts, recovery journals

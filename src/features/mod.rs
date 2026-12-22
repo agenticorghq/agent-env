@@ -9,15 +9,17 @@ pub mod repo;
 pub mod skill;
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap_complete::engine::CompletionCandidate;
 use serde_json::{Map, Value};
 
-use crate::engine::catalog::load_catalog;
+use crate::engine::catalog::{load_catalog, read_catalog_overlay};
 use crate::engine::global::global_root;
 use crate::engine::model::{Catalog, built_in_catalog, validate_id};
-use crate::engine::project::{ApplyOutput, git_root};
+use crate::engine::project::{ApplyOutput, git_root, read_project};
+use crate::engine::shared_catalog::{SHARED_CATALOG_PATH, repo_catalog};
+use crate::engine::sources::Sources;
 use crate::shell::cache::{CachedCandidate, read_candidates, write_candidates};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
@@ -26,6 +28,47 @@ pub fn load_active_catalog() -> Result<Catalog, ShellError> {
     let root = global_root()?;
     let base = built_in_catalog();
     load_catalog(&root, &base)
+}
+
+/// The catalog for changing this repository, fetching a pinned shared catalog when it is not saved.
+pub fn load_repo_catalog(root: &Path, sources: &mut Sources) -> Result<Catalog, ShellError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    repo_catalog(root, &built_in_catalog(), overlay.as_ref(), Some(sources))?
+        .ok_or_else(|| ShellError::runtime("Shared catalog is not available"))
+}
+
+/// The catalog for reporting on this repository, without network access. Installed content comes
+/// from the lock, so a missing or edited saved catalog is reported as drift, not as an error here.
+pub fn load_saved_repo_catalog(root: &Path) -> Result<Catalog, ShellError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    match repo_catalog(root, &built_in_catalog(), overlay.as_ref(), None)? {
+        Some(catalog) => Ok(catalog),
+        None => load_active_catalog(),
+    }
+}
+
+/// What can be installed here: the shared catalog in a repository that pins one, and otherwise the
+/// personal catalog.
+pub fn load_listing_catalog() -> Result<Catalog, ShellError> {
+    let pinned = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| git_root(&cwd).ok())
+        .filter(|root| read_project(root).is_ok_and(|p| p.shared.catalog.is_some()));
+    let Some(root) = pinned else {
+        return load_active_catalog();
+    };
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    repo_catalog(&root, &built_in_catalog(), overlay.as_ref(), None)?.ok_or_else(|| {
+        ShellError::runtime_with_help(
+            format!("The shared catalog is missing or was changed: {SHARED_CATALOG_PATH}"),
+            "Run `agent-env apply` to restore it",
+        )
+    })
+}
+
+/// Label for a catalog entry that is not built in.
+pub fn custom_label(catalog: &Catalog) -> &'static str {
+    if catalog.shared.is_some() { "shared" } else { "custom" }
 }
 
 pub fn require_git_root() -> Result<PathBuf, ShellError> {

@@ -8,6 +8,7 @@ pub mod persona;
 pub mod plugins;
 pub mod project;
 pub mod render;
+pub mod shared_catalog;
 pub mod skills;
 pub mod sources;
 pub mod updater;

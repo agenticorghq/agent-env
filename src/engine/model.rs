@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::engine::git_source::validate_ref;
 use crate::engine::mcp::{McpServer, validate_servers};
 use crate::engine::persona::PersonaSettings;
+use crate::engine::shared_catalog::SharedContext;
 pub use crate::engine::git_source::validate_source;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{sha256_hex, validate_relative};
@@ -35,7 +36,7 @@ static FM_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)^name:\s*['"]?([a-z0-9_-]+)['"]?\s*$"#).unwrap());
 
 pub static MANAGED_REPO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|\.cursor/agents/.+|\.github/agents/.+\.agent\.md|AGENTS\.md|CLAUDE\.md)$|^(?:\.mcp\.json|\.cursor/mcp\.json|\.codex/config\.toml|\.agents/mcp_config\.json)$").unwrap()
+    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|\.cursor/agents/.+|\.github/agents/.+\.agent\.md|AGENTS\.md|CLAUDE\.md)$|^(?:\.mcp\.json|\.cursor/mcp\.json|\.codex/config\.toml|\.agents/mcp_config\.json|\.agents/catalog\.json)$").unwrap()
 });
 pub static MANAGED_HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:\.agents/skills/.+|\.claude/(?:skills/.+|CLAUDE\.md)|\.codex/AGENTS\.md|\.copilot/copilot-instructions\.md|\.gemini/(?:GEMINI\.md|config/skills/.+|config/plugins/.+|antigravity-cli/skills/.+)|\.agent-env/library/.+)$").unwrap()
@@ -121,6 +122,9 @@ pub struct Manifest {
     pub plugins: Vec<NativePlugin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<McpServer>,
+    /// Team catalog for this repository: the folder that holds its catalog.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<GitSource>,
 }
 
 impl Manifest {
@@ -132,6 +136,7 @@ impl Manifest {
             skills: Vec::new(),
             plugins: Vec::new(),
             mcp: Vec::new(),
+            catalog: None,
         }
     }
 
@@ -216,6 +221,19 @@ pub struct Catalog {
     pub profiles: BTreeMap<String, ProfileSpec>,
     #[serde(skip)]
     pub overlay: OverlayMeta,
+    /// Set when the repository pins a shared catalog, which this catalog then includes.
+    #[serde(skip)]
+    pub shared: Option<Arc<SharedContext>>,
+}
+
+impl Catalog {
+    /// The catalog for a repository's shared or ignored personal declarations.
+    pub fn for_scope(&self, local: bool) -> &Catalog {
+        match &self.shared {
+            Some(ctx) if local => &ctx.personal,
+            _ => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,7 +580,7 @@ pub fn validate_manifest_value(raw: &Value, local: bool) -> Result<Manifest, She
     if obj.get("schema").and_then(|v| v.as_u64()) != Some(1) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
-    let allowed = ["schema", "harnesses", "components", "skills", "plugins", "mcp"];
+    let allowed = ["schema", "harnesses", "components", "skills", "plugins", "mcp", "catalog"];
     if !obj.keys().all(|k| allowed.contains(&k.as_str())) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
@@ -603,6 +621,14 @@ pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
         ));
     }
     validate_servers(&m.mcp)?;
+    if let Some(pin) = &m.catalog {
+        if local {
+            return Err(ShellError::runtime(
+                "A shared catalog belongs in shared .agents/env.json, not local override",
+            ));
+        }
+        pin.validate()?;
+    }
     for (p, names) in &m.components {
         validate_component(p)?;
         let uniq: BTreeSet<&String> = names.iter().collect();

@@ -7,10 +7,11 @@ use crate::engine::catalog::{build_creation_prompt, upsert_profile};
 use crate::engine::global::global_root;
 use crate::engine::model::{built_in_catalog, expand, parse_harness_list, validate_id};
 use crate::engine::project::{install_project_profile, remove_project_profile};
+use crate::engine::shared_catalog::explain_missing;
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    complete_profiles, load_active_catalog, parse_csv_list, print_apply_output, read_stdin_json,
+    complete_profiles, load_active_catalog, load_listing_catalog, load_repo_catalog, custom_label, parse_csv_list, print_apply_output, read_stdin_json,
     refresh_completion_caches, require_git_root, resolve_name_with_stdin,
 };
 use crate::shell::context::ExecutionContext;
@@ -151,14 +152,14 @@ impl ToTableRow for ProfileListEntry {
 pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliError> {
     match &args.command {
         ProfileCmd::List => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             refresh_completion_caches(&catalog);
             let entries: Vec<ProfileListEntry> = catalog
                 .profiles
                 .iter()
                 .map(|(name, p)| {
                     let source = if catalog.overlay.custom_profiles.contains(name) {
-                        "custom"
+                        custom_label(&catalog)
                     } else if catalog.overlay.extended_profiles.contains(name) {
                         "extended"
                     } else {
@@ -182,7 +183,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             Ok(())
         }
         ProfileCmd::Show { profile } => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             let name = validate_id(profile)?;
             let spec = catalog
                 .profiles
@@ -190,7 +191,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 .ok_or_else(|| ShellError::runtime(format!("Unknown profile: {name}")))?;
             let resolved = expand(&catalog, std::slice::from_ref(&name))?;
             let source_label = if catalog.overlay.custom_profiles.contains(&name) {
-                "custom"
+                custom_label(&catalog)
             } else if catalog.overlay.extended_profiles.contains(&name) {
                 "extended"
             } else {
@@ -255,12 +256,12 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
+            let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let parsed_h = match harnesses.as_deref() {
                 Some(raw) => Some(parse_harness_list(raw)?),
                 None => None,
             };
-            let mut sources = Sources::default();
             let out = install_project_profile(
                 &root,
                 &catalog,
@@ -269,8 +270,20 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 *no_hooks,
                 parsed_h.as_deref(),
                 &mut sources,
-            )?;
+            )
+            .map_err(|e| explain_missing(&catalog, e))?;
             print_apply_output(ctx, &out)?;
+            let personal = |n: &String| {
+                catalog.overlay.custom_profiles.contains(n)
+                    || catalog.overlay.extended_profiles.contains(n)
+            };
+            if catalog.shared.is_none()
+                && expand(&catalog, std::slice::from_ref(profile))?.profiles.iter().any(personal)
+            {
+                ctx.note(&format!(
+                    "{profile} uses your personal catalog. Teammates can apply this repository, but not update it. To share the catalog, put it in a Git repository and run `agent-env catalog use <owner/repo>`."
+                ));
+            }
             Ok(())
         }
         ProfileCmd::Remove {
@@ -279,8 +292,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out =
                 remove_project_profile(&root, &catalog, profile, path, *no_hooks, &mut sources)?;
             print_apply_output(ctx, &out)?;

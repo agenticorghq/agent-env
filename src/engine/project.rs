@@ -22,6 +22,7 @@ use crate::engine::plugins::{
 use crate::engine::render::{
     DriftEntry, Lock, compile_repo, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
 };
+use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
 use crate::engine::sources::{Sources, head, repo_git};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
@@ -525,7 +526,7 @@ pub fn check_project(
     validate_paths(root, &cur.shared)?;
     validate_paths(root, &cur.local)?;
     let sr = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let lr = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+    let lr = resolve_recipe(catalog.for_scope(true), &cur.local, &cur.local_lock, true, false, None)?;
     if validate_only {
         return Ok(CheckResult {
             root: root.to_string_lossy().into_owned(),
@@ -620,7 +621,7 @@ pub fn apply_project(
         Some(&current.shared),
     )?;
     let mut lr = resolve_recipe(
-        catalog,
+        catalog.for_scope(true),
         &local,
         &current.local_lock,
         true,
@@ -628,11 +629,19 @@ pub fn apply_project(
         Some(&current.local),
     )?;
     refresh_catalog_skills(catalog, &mut sr, &options.refresh_shared)?;
-    refresh_catalog_skills(catalog, &mut lr, &options.refresh_local)?;
+    refresh_catalog_skills(catalog.for_scope(true), &mut lr, &options.refresh_local)?;
     preflight_plugins(root, &sr.plugins, &lr.plugins)?;
 
     let prefetched = verify_plugin_sources(root, &sr.plugins, &lr.plugins, sources)?;
-    let sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
+    let mut sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
+    if let Some(pin) = &shared.catalog {
+        let ctx = catalog
+            .shared
+            .as_ref()
+            .filter(|ctx| ctx.saved.source == *pin)
+            .ok_or_else(|| ShellError::runtime("The shared catalog in use is not the pinned one"))?;
+        sw.insert(SHARED_CATALOG_PATH.to_string(), ctx.saved.wanted()?);
+    }
     let lw = compile_repo(
         root,
         &lr,
@@ -1412,6 +1421,8 @@ pub struct ProjectInspection {
     pub local_skills: Vec<DeclaredSkill>,
     pub desired_plugins: Vec<ScopedPlugin>,
     pub mcp_servers: Vec<McpServer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_catalog: Option<GitSource>,
     pub workspace_validations: BTreeMap<String, ValidationEntry>,
     pub native_receipts: BTreeMap<String, NativePluginReceipt>,
     pub live_native: Option<Vec<LivePluginEntry>>,
@@ -1497,7 +1508,7 @@ pub fn inspect_project(
 ) -> Result<ProjectInspection, ShellError> {
     let cur = read_project(root)?;
     let s = resolve_recipe(catalog, &cur.shared, &cur.shared_lock, false, false, None)?;
-    let l = resolve_recipe(catalog, &cur.local, &cur.local_lock, true, false, None)?;
+    let l = resolve_recipe(catalog.for_scope(true), &cur.local, &cur.local_lock, true, false, None)?;
 
     let mut managed = cur.shared_lock.files.clone();
     managed.extend(cur.local_lock.files.clone());
@@ -1610,6 +1621,7 @@ pub fn inspect_project(
         local_skills: cur.local.skills,
         desired_plugins,
         mcp_servers: cur.shared.mcp,
+        shared_catalog: cur.shared.catalog,
         workspace_validations,
         native_receipts: receipts,
         live_native,

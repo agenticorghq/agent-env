@@ -5,7 +5,7 @@ use crate::engine::project::{
 };
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_active_catalog, print_apply_output, require_git_root};
+use crate::features::{load_repo_catalog, print_apply_output, require_git_root};
 use crate::shell::context::ExecutionContext;
 
 #[derive(Debug, Args)]
@@ -77,8 +77,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = install_project_plugin(
                 &root,
                 &catalog,
@@ -103,8 +103,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = remove_project_plugin(
                 &root,
                 &catalog,

@@ -366,6 +366,18 @@ impl Sources {
         Ok(result)
     }
 
+    /// One regular file at a pinned commit, or `None` when it does not exist.
+    pub fn file(&mut self, repo: &str, rev: &str, path: &str) -> Result<Option<Blob>, ShellError> {
+        validate_relative(path, false)?;
+        let root = self.checkout(repo, rev)?;
+        let rows: Vec<TreeRow> = self
+            .list(&root, &[path], false)?
+            .into_iter()
+            .filter(|r| r.name == path)
+            .collect();
+        Ok(self.blobs(&root, &rows)?.remove(path))
+    }
+
     pub fn tree(
         &mut self,
         repo: &str,

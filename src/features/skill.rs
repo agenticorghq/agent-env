@@ -12,7 +12,7 @@ use crate::engine::skills::{
 use crate::engine::sources::{DiscoveredSkill, Sources};
 use crate::error::CliError;
 use crate::features::{
-    complete_skills, load_active_catalog, print_apply_output, refresh_completion_caches,
+    complete_skills, load_listing_catalog, load_repo_catalog, custom_label, print_apply_output, refresh_completion_caches,
     require_git_root,
 };
 use crate::shell::context::ExecutionContext;
@@ -357,14 +357,14 @@ pub fn print_moves(ctx: &mut ExecutionContext, rows: &[SkillStatus]) -> Result<(
 pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError> {
     match &args.command {
         SkillCmd::List => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             refresh_completion_caches(&catalog);
             let entries: Vec<SkillListEntry> = catalog
                 .skills
                 .iter()
                 .map(|(name, spec)| {
                     let source = if catalog.overlay.custom_skills.contains(name) {
-                        "custom"
+                        custom_label(&catalog)
                     } else if catalog.overlay.overridden_skills.contains(name) {
                         "overridden"
                     } else {
@@ -391,13 +391,13 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
         }
         SkillCmd::Show { name } => {
             let id_name = validate_id(name)?;
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             let spec = catalog
                 .skills
                 .get(&id_name)
                 .ok_or_else(|| ShellError::runtime(format!("Unknown skill: {id_name}")))?;
             let source_label = if catalog.overlay.custom_skills.contains(&id_name) {
-                "custom"
+                custom_label(&catalog)
             } else if catalog.overlay.overridden_skills.contains(&id_name) {
                 "overridden"
             } else {
@@ -465,7 +465,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 return print_source_skills(ctx, &request);
             }
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
+            let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let args = InstallSkillArgs {
                 request,
                 path,
@@ -473,7 +474,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 local: *local,
                 no_hooks: *no_hooks,
             };
-            let out = install_skill(&root, &catalog, &args, &mut Sources::default())?;
+            let out = install_skill(&root, &catalog, &args, &mut sources)?;
             print_apply_output(ctx, &out)?;
             Ok(())
         }
@@ -486,7 +487,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
+            let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let filter = SkillFilter {
                 names,
                 path: path.as_deref(),
@@ -499,7 +501,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 &retarget.retarget(),
                 *dry_run,
                 *no_hooks,
-                &mut Sources::default(),
+                &mut sources,
             )?;
             if ctx.json {
                 ctx.write_json(&json!({
@@ -525,13 +527,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             check,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
+            let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let filter = SkillFilter {
                 names,
                 path: path.as_deref(),
                 local: *local,
             };
-            let rows = outdated_skills(&root, &catalog, &filter, &mut Sources::default())?;
+            let rows = outdated_skills(&root, &catalog, &filter, &mut sources)?;
             print_outdated(ctx, &rows, *check)
         }
         SkillCmd::Remove {
@@ -541,8 +544,8 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             no_hooks,
         } => {
             let root = require_git_root()?;
-            let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
+            let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = remove_external_skill(
                 &root,
                 &catalog,
