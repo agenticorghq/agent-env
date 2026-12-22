@@ -82,14 +82,14 @@ agent-env mcp remove playwright
 | Antigravity | `.agents/mcp_config.json` | No |
 
 - **Secrets stay out of Git.** Name the variable (`--env-var`, `--bearer-env`, `--header-env HEADER=VAR`) and each person sets it in their own environment. `--env` and `--header` take fixed, non-secret values. Common secret names and token formats are rejected, but that check cannot recognize every secret, so review what you commit. A server that needs a variable is not written for Antigravity, whose config cannot reference one.
-- **Your own entries are kept.** AgentEnv manages only the servers you add with it, and only the settings it writes for them; tool approvals, timeouts and similar settings that you or an agent add to an entry stay. It stops if a different entry with the same name already exists, or if the command, URL, headers or environment of a managed entry was edited by hand. JSON files must not contain comments, and are reformatted when a server is added or removed (integers beyond 64 bits lose precision); TOML formatting and comments are kept.
+- **Your own entries are kept.** AgentEnv manages only the servers you add with it, and only the settings it writes for them; tool approvals, timeouts and similar settings that you or an agent add to an entry stay. It stops if a different entry with the same name already exists, or if the command, URL, headers or environment of a managed entry was edited by hand. JSON files must not contain comments, and are reformatted when a server is added or removed (integers beyond 64 bits lose precision); TOML formatting and comments are kept, except inside a list or table whose content changes.
 - **Cursor before 3.37** can leave variables whose names end in `_TOKEN`, `_KEY` or `_SECRET` unexpanded on macOS and Linux. Update Cursor, or use a variable with another ending.
 - **Repository-wide only.** Servers are declared in `.agents/env.json` and written at the repo root. Use each agent's own `mcp add` command for personal servers.
 - AgentEnv never starts a server. Your agent asks for approval, or for the project to be trusted, as usual. Copilot's cloud agent on github.com takes its MCP servers from the repository settings instead.
 
 ### Cursor and Copilot
 
-Both are opt-in: repositories and machines set up without `--harnesses` keep configuring Claude Code, Codex and Antigravity only. `--harnesses all` selects all five.
+Both are opt-in: repositories and machines set up without `--harnesses` keep configuring Claude Code, Codex and Antigravity only. The first interactive `machine apply` asks, and preselects the agents it finds. `--harnesses all` selects all five. Older AgentEnv versions refuse a repository that uses these agents or MCP servers, so upgrade everyone first.
 
 - **Cursor** gets `.cursor/agents/` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` gives it the shared skills in `~/.agents/skills/` but no global instructions, because Cursor keeps those in its settings.
 - **Copilot** gets `.github/agents/*.agent.md` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` adds a marked block to `~/.copilot/copilot-instructions.md`.

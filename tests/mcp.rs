@@ -276,6 +276,12 @@ fn replacing_a_server_keeps_toml_comments() {
     repo.write(".codex/config.toml", styled);
     repo.mcp(&["add", "x", "--replace", "--env", "A=c", "--", "npx", "a"]).success();
     assert_eq!(repo.text(".codex/config.toml"), styled.replace("\"b\"", "\"c\""));
+
+    let head = "[mcp_servers.x]\ncommand = \"npx\"\nargs = [\"a\"]\n";
+    repo.write(".codex/config.toml", &format!("{head}\n[mcp_servers.x.env]\nA = \"c\"\n"));
+    repo.run(&["apply", "--check"]).success();
+    repo.mcp(&["add", "x", "--replace", "--env", "A=d", "--", "npx", "a"]).success();
+    assert_eq!(repo.text(".codex/config.toml"), format!("{head}env = {{ A = \"d\" }}\n"));
 }
 
 #[test]

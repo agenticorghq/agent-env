@@ -525,13 +525,12 @@ impl Doc {
                         let mut next = json_to_toml(value);
                         match slot.get_mut(key) {
                             Some(item) if toml_to_json(item) == *value => {}
-                            Some(item) => {
-                                if let Some(old) = item.as_value() {
-                                    *next.decor_mut() = old.decor().clone();
-                                }
-                                *item = Item::Value(next);
+                            Some(Item::Value(old)) => {
+                                *next.decor_mut() = old.decor().clone();
+                                *old = next;
                             }
-                            None => {
+                            _ => {
+                                slot.remove(key);
                                 slot.insert(key, Item::Value(next));
                             }
                         }
