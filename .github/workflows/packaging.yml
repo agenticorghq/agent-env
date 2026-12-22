@@ -59,6 +59,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up a repository with the latest release
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # Shared runner addresses often hit the anonymous API limit.
         run: |
           set -euo pipefail
           HOME="$RUNNER_TEMP" sh install.sh

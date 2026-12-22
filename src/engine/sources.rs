@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
+use serde::Serialize;
 use serde_json::{Value, json};
 
+pub use crate::engine::git_source::GitUrlResolver;
+use crate::engine::git_source::{default_git_url_resolver, git_isolated, git_remote, resolve_ref};
 use crate::engine::model::{
     GitSource, NativePlugin, Skill, parse_frontmatter, posix_dirname, validate_id,
     validate_revision, validate_source,
@@ -22,6 +25,13 @@ pub struct Blob {
     pub mode: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredSkill {
+    pub name: String,
+    pub path: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone)]
 struct TreeRow {
     mode: String,
@@ -30,8 +40,11 @@ struct TreeRow {
     name: String,
 }
 
-pub type GitUrlResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
+/// Commit under which a fetched source is recorded in its temporary repository.
+const PIN_REF: &str = "refs/agent-env/pin";
 
+static DESCRIPTION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^description:[ \t]*([^\s>|][^\r\n]*)$").unwrap());
 static FENCE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[ \t]{0,3}(`{3,}|~{3,})").unwrap());
 static CLOSING_REST_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[ \t]*\r?\n?$").unwrap());
@@ -42,52 +55,6 @@ static MANUAL_HEADER_STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^(disable-model-invocation|user-invocable):[^\r\n]*\r?\n?").unwrap()
 });
 static CODEX_DEPS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^dependencies:").unwrap());
-
-pub fn default_git_url_resolver() -> GitUrlResolver {
-    Arc::new(|repo: &str| format!("https://github.com/{repo}.git"))
-}
-
-fn protocol_args_for(url: &str) -> Vec<&'static str> {
-    if url.starts_with("https://") {
-        vec![
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-        ]
-    } else {
-        Vec::new()
-    }
-}
-
-fn git_isolated(args: &[&str], cwd: &Path, input: Option<&[u8]>) -> Result<Vec<u8>, ShellError> {
-    let mut env_overrides = BTreeMap::new();
-    env_overrides.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
-    env_overrides.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
-    env_overrides.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-
-    let mut full: Vec<&str> = Vec::with_capacity(args.len() + 5);
-    full.extend_from_slice(&[
-        "git",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ]);
-    full.extend_from_slice(args);
-
-    run_command(
-        &full,
-        cwd,
-        CommandOptions {
-            env_overrides: Some(env_overrides),
-            clear_git_env: true,
-            input,
-            interactive: false,
-            timeout_ms: None,
-        },
-    )
-}
 
 pub fn repo_git(args: &[&str], cwd: &Path) -> Result<Vec<u8>, ShellError> {
     let mut full: Vec<&str> = Vec::with_capacity(args.len() + 5);
@@ -103,19 +70,8 @@ pub fn repo_git(args: &[&str], cwd: &Path) -> Result<Vec<u8>, ShellError> {
 }
 
 pub fn head(repo: &str, resolve_url: Option<&GitUrlResolver>) -> Result<String, ShellError> {
-    validate_source(repo)?;
     let default_resolver = default_git_url_resolver();
-    let resolver = resolve_url.unwrap_or(&default_resolver);
-    let url = resolver(repo);
-    let mut args = protocol_args_for(&url);
-    args.extend_from_slice(&["ls-remote", &url, "HEAD"]);
-    let out = git_isolated(&args, &std::env::temp_dir(), None)?;
-    let text = String::from_utf8_lossy(&out);
-    let first = text
-        .split_whitespace()
-        .next()
-        .unwrap_or("");
-    validate_revision(first)
+    resolve_ref(repo, None, resolve_url.unwrap_or(&default_resolver))
 }
 
 fn replace_outside_code_fences<F>(
@@ -254,15 +210,42 @@ impl Sources {
         }
         git_isolated(&init_args, &root, None)?;
 
-        let mut fetch_args = protocol_args_for(&url);
-        fetch_args.extend_from_slice(&["fetch", "-q", "--depth=1", "--no-tags", &url, rev]);
-        git_isolated(&fetch_args, &root, None)?;
+        let fetched = git_remote(
+            &["fetch", "-q", "--depth=1", "--no-tags", &url, rev],
+            &root,
+            repo,
+            &url,
+        );
+        match fetched {
+            // Some hosts refuse to serve a commit by SHA; fetch every branch and tag instead.
+            Err(e) if e.to_string().contains("unadvertised object") => {
+                git_remote(
+                    &[
+                        "fetch",
+                        "-q",
+                        "--no-tags",
+                        &url,
+                        "+refs/heads/*:refs/agent-env/heads/*",
+                        "+refs/tags/*:refs/agent-env/tags/*",
+                    ],
+                    &root,
+                    repo,
+                    &url,
+                )?;
+            }
+            other => {
+                other?;
+            }
+        }
 
-        let parsed_out = git_isolated(&["rev-parse", "FETCH_HEAD^{commit}"], &root, None)?;
+        let commit = format!("{rev}^{{commit}}");
+        let parsed_out = git_isolated(&["rev-parse", "--verify", "-q", &commit], &root, None)
+            .map_err(|_| ShellError::runtime(format!("Commit {rev} not found in {repo}")))?;
         let parsed = String::from_utf8_lossy(&parsed_out).trim().to_string();
         if parsed != rev {
             return Err(ShellError::runtime("Git revision mismatch"));
         }
+        git_isolated(&["update-ref", PIN_REF, rev], &root, None)?;
         self.roots.insert(cache_key, root.clone());
         Ok(root)
     }
@@ -273,7 +256,7 @@ impl Sources {
         paths: &[&str],
         validate_all_paths: bool,
     ) -> Result<Vec<TreeRow>, ShellError> {
-        let mut args = vec!["ls-tree", "-r", "-z", "FETCH_HEAD", "--"];
+        let mut args = vec!["ls-tree", "-r", "-z", PIN_REF, "--"];
         args.extend_from_slice(paths);
         let raw = git_isolated(&args, root, None)?;
         let text = String::from_utf8_lossy(&raw);
@@ -383,6 +366,18 @@ impl Sources {
         Ok(result)
     }
 
+    /// One regular file at a pinned commit, or `None` when it does not exist.
+    pub fn file(&mut self, repo: &str, rev: &str, path: &str) -> Result<Option<Blob>, ShellError> {
+        validate_relative(path, false)?;
+        let root = self.checkout(repo, rev)?;
+        let rows: Vec<TreeRow> = self
+            .list(&root, &[path], false)?
+            .into_iter()
+            .filter(|r| r.name == path)
+            .collect();
+        Ok(self.blobs(&root, &rows)?.remove(path))
+    }
+
     pub fn tree(
         &mut self,
         repo: &str,
@@ -434,6 +429,37 @@ impl Sources {
             }
         }
         Ok(result)
+    }
+
+    /// Every installable skill in a repository: a `SKILL.md` whose frontmatter has a valid name.
+    pub fn discover(&mut self, repo: &str, rev: &str) -> Result<Vec<DiscoveredSkill>, ShellError> {
+        let root = self.checkout(repo, rev)?;
+        let rows: Vec<TreeRow> = self
+            .list(&root, &["."], false)?
+            .into_iter()
+            .filter(|r| r.name == "SKILL.md" || r.name.ends_with("/SKILL.md"))
+            .filter(|r| r.kind == "blob" && (r.mode == "100644" || r.mode == "100755"))
+            .filter(|r| validate_relative(&r.name, false).is_ok())
+            .collect();
+        let mut found = Vec::new();
+        for (file, blob) in self.blobs(&root, &rows)? {
+            let Some(fm) = parse_frontmatter(&String::from_utf8_lossy(&blob.data)) else {
+                continue;
+            };
+            let Some(name) = fm.name.as_deref().and_then(|n| validate_id(n).ok()) else {
+                continue;
+            };
+            let description = DESCRIPTION_RE
+                .captures(&fm.header)
+                .map(|c| c[1].trim().trim_matches(['"', '\'']).to_string())
+                .unwrap_or_default();
+            found.push(DiscoveredSkill {
+                name,
+                path: posix_dirname(&file).to_string(),
+                description,
+            });
+        }
+        Ok(found)
     }
 
     pub fn plugin(&mut self, spec: &NativePlugin) -> Result<BTreeMap<String, Blob>, ShellError> {
@@ -525,8 +551,9 @@ impl Sources {
         })?;
         if fm.name.as_deref() != Some(spec.name.as_str()) {
             return Err(ShellError::runtime(format!(
-                "Upstream skill name mismatch: {}",
-                spec.name
+                "Upstream skill name mismatch: {} (SKILL.md says {})",
+                spec.name,
+                fm.name.as_deref().unwrap_or("nothing usable")
             )));
         }
 
@@ -573,9 +600,10 @@ impl Sources {
             );
             if let Some(yaml) = result.get("agents/openai.yaml").cloned() {
                 if CODEX_DEPS_RE.is_match(&String::from_utf8_lossy(&yaml.data)) {
-                    return Err(ShellError::runtime(
-                        "Manual skill has unsupported Codex dependencies",
-                    ));
+                    return Err(ShellError::runtime(format!(
+                        "Manual skill has unsupported Codex dependencies: {}",
+                        spec.name
+                    )));
                 }
                 if result.contains_key("agents/openai.upstream.yaml.txt") {
                     return Err(ShellError::runtime(

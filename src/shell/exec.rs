@@ -182,15 +182,28 @@ fn format_exit_error(args: &[&str], status: std::process::ExitStatus, stderr: &[
         String::new()
     };
     let err_str = String::from_utf8_lossy(stderr);
-    let tail = if err_str.len() > 1500 {
-        &err_str[err_str.len() - 1500..]
-    } else {
-        &err_str
-    };
+    let mut start = err_str.len().saturating_sub(1500);
+    while !err_str.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &err_str[start..];
     let suffix = if tail.trim().is_empty() {
         String::new()
     } else {
         format!(": {tail}")
     };
     ShellError::runtime(format!("{label} failed{detail}{suffix}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_non_ascii_errors_are_cut_between_characters() {
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let stderr = format!("{}x", "é".repeat(1000));
+        let err = format_exit_error(&["git"], status, stderr.as_bytes()).to_string();
+        assert!(err.ends_with("éx"));
+    }
 }

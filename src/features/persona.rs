@@ -9,7 +9,7 @@ use crate::engine::model::{built_in_catalog, validate_id};
 use crate::engine::persona::PersonaSettings;
 use crate::error::CliError;
 use crate::features::{
-    complete_personas, load_active_catalog, parse_csv_list, read_stdin_json,
+    complete_personas, load_active_catalog, load_listing_catalog, custom_label, parse_csv_list, read_stdin_json,
     refresh_completion_caches, resolve_name_with_stdin,
 };
 use crate::shell::context::ExecutionContext;
@@ -160,14 +160,14 @@ impl ToTableRow for PersonaListEntry {
 pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliError> {
     match &args.command {
         PersonaCmd::List => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             refresh_completion_caches(&catalog);
             let entries: Vec<PersonaListEntry> = catalog
                 .specialists
                 .iter()
                 .map(|(name, spec)| {
                     let source = if catalog.overlay.custom_specialists.contains(name) {
-                        "custom"
+                        custom_label(&catalog)
                     } else if catalog.overlay.extended_specialists.contains(name) {
                         "extended"
                     } else {
@@ -190,14 +190,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
             Ok(())
         }
         PersonaCmd::Show { name } => {
-            let catalog = load_active_catalog()?;
+            let catalog = load_listing_catalog()?;
             let id_name = validate_id(name)?;
             let spec = catalog
                 .specialists
                 .get(&id_name)
                 .ok_or_else(|| ShellError::runtime(format!("Unknown specialist: {id_name}")))?;
             let source_label = if catalog.overlay.custom_specialists.contains(&id_name) {
-                "custom"
+                custom_label(&catalog)
             } else if catalog.overlay.extended_specialists.contains(&id_name) {
                 "extended"
             } else {

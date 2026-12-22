@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::git_source::is_github_shorthand;
 use crate::engine::model::{
     Manifest, NativePlugin, stable_key, validate_manifest,
 };
@@ -161,6 +162,7 @@ struct MarketplaceRow {
     name: Option<String>,
     source: Option<String>,
     repo: Option<String>,
+    url: Option<String>,
     #[serde(rename = "ref")]
     git_ref: Option<String>,
 }
@@ -332,6 +334,16 @@ fn match_row<'a>(
     Ok(found.into_iter().next())
 }
 
+/// Claude Code reads an `https://` address as a Git repository only when it ends in `.git`
+/// (Azure DevOps `/_git/` addresses have no such form and are passed through).
+fn marketplace_url(repo: &str) -> String {
+    if repo.starts_with("https://") && !repo.ends_with(".git") && !repo.contains("/_git/") {
+        format!("{repo}.git")
+    } else {
+        repo.to_string()
+    }
+}
+
 fn observe_marketplace(root: &Path, p: &NativePlugin) -> Result<Option<MarketplaceRow>, ShellError> {
     let name = p.id.split('@').nth(1).unwrap_or("");
     let out = run_command(
@@ -359,11 +371,17 @@ fn observe_marketplace(root: &Path, p: &NativePlugin) -> Result<Option<Marketpla
         return Err(ShellError::runtime(format!("Ambiguous marketplace {name}")));
     }
     if let Some(first) = found.first() {
-        let ok = first.source.as_deref() == Some("github")
-            && first
-                .repo
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(&p.repo))
+        let same_source = if is_github_shorthand(&p.repo) {
+            first.source.as_deref() == Some("github")
+                && first
+                    .repo
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&p.repo))
+        } else {
+            first.source.as_deref() == Some("git")
+                && first.url.as_deref() == Some(marketplace_url(&p.repo).as_str())
+        };
+        let ok = same_source
             && first.git_ref.as_deref() == Some(p.revision.as_str());
         if !ok {
             return Err(ShellError::runtime(format!(
@@ -379,7 +397,7 @@ fn ensure_marketplace(root: &Path, p: &NativePlugin, scope: PluginScope) -> Resu
     if observe_marketplace(root, p)?.is_some() {
         return Ok(());
     }
-    let repo_ref = format!("{}#{}", p.repo, p.revision);
+    let repo_ref = format!("{}#{}", marketplace_url(&p.repo), p.revision);
     run_command(
         &[
             "claude",
