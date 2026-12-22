@@ -5,7 +5,7 @@ use crate::features::{catalog, completion, machine, mcp, persona, plugin, profil
 #[derive(Debug, Parser)]
 #[command(
     name = "agent-env",
-    about = "Personal agent environment manager (repository scope by default; global scope explicit)",
+    about = "Set up coding agents the same way in every repository, for you, your team or your organization (repository scope by default; machine scope explicit)",
     disable_version_flag = true,
     propagate_version = false,
     arg_required_else_help = false

@@ -1,0 +1,28 @@
+name: AgentEnv check
+description: Fail when a repository's coding agent files no longer match its AgentEnv lock.
+author: Agentic Org HQ
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  version:
+    description: >-
+      AgentEnv release to use, such as v0.2.0. Defaults to the release tag this action is pinned to,
+      or the latest stable release when it is pinned to a branch or commit.
+    required: false
+    default: ''
+  working-directory:
+    description: Any directory inside the repository to check.
+    required: false
+    default: '.'
+runs:
+  using: composite
+  steps:
+    - name: Check for drift
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/scripts/action-check.sh"

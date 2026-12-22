@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Desired State Configuration (DSC) for Claude Code, Codex, and Google Antigravity"
+description = "Same skills, personas and instructions for every coding agent and repository"
 repository = "https://github.com/agenticorghq/agent-env"
 homepage = "https://github.com/agenticorghq/agent-env#readme"
 

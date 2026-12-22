@@ -184,7 +184,7 @@ function main(): void {
           .find((t) => SEMVER_RE.test(t.replace(/^v/, ""))) ?? null);
 
   const range = latestTag ? `${latestTag}..HEAD` : "HEAD";
-  const rawLog = runGit(["log", range, "--format=%B%x1e"]);
+  const rawLog = runGit(["log", range, "--format=%B%x1e", "--", ".", ":(exclude)Formula"]);
   const commits = rawLog
     .split("\x1e")
     .map((s) => s.trim())

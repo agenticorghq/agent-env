@@ -351,6 +351,21 @@ This combines the declarations of both branches, keeps the versions that they ha
 - If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
 - Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and the file is still exactly what Git made of them. If you changed it afterwards, staged or not, it is listed as `edited`. After `git merge --squash` or `git stash pop`, files that Git combined without a conflict are also listed as `edited`, because Git does not say where they came from; `--overwrite` is right if you did not change them. Copies go to `.agents/.state/replaced/`.
 
+## CI check
+
+`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited (and not [kept](#when-a-file-conflicts)), is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | See below | Release to run, such as `v0.2.0` |
+| `working-directory` | `.` | Any directory inside the repository to check |
+
+Without `version`, the action runs the release it is pinned to (`uses: agenticorghq/agent-env@vX.Y.Z`, for releases after v0.2.0), or the latest stable release when it is pinned to a branch or commit. Use the version your team uses: older releases refuse a lock that needs newer features.
+
+On other CI systems, install AgentEnv and run `agent-env apply --check` yourself. It exits `0` when clean, `1` on drift and `2` when it cannot check.
+
+---
+
 ## Shell completion
 
 Enable zero-network dynamic `<TAB>` completion for subcommands, profiles, personas, and skills:

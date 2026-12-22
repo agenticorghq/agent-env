@@ -49,6 +49,7 @@ What CI (`.github/workflows/agent-env.yml`, called directly on `v*` tag pushes o
 1. **Test (`ubuntu-latest`):** verifies single-implementation guard, `Cargo.toml` / `Cargo.lock` / `catalog/agent-env.yml` / tag version parity, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and `cargo test --locked --test source_smoke -- --ignored`.
 2. **Build (`linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`):** compiles each stripped standalone Rust binary with the embedded SemVer version (`agent-env 0.1.1 (<tag-or-sha>)`), signs & notarizes macOS binaries with strict zero-JIT Hardened Runtime when Apple secrets are configured, runs the full smoke suite against the signed binary, and writes `.sha256` checksums.
 3. **Release:** verifies all 8 artifacts + SHA-256 checksums, publishes GitHub Artifact Build Provenance Attestations (`actions/attest-build-provenance`), and creates the GitHub Release atomically (stable for `vX.Y.Z`, prerelease for `vX.Y.Z-*`) with categorized auto-generated release notes (`.github/release.yml`).
+4. **Homebrew:** after a stable release, regenerates `Formula/agent-env.rb` from the published checksums with `scripts/update-homebrew.ts` and commits it to the default branch. This repository is its own tap. If that job fails, the release is still published; re-run the job.
 
 ---
 
