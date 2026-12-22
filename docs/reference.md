@@ -139,7 +139,7 @@ The same settings in JSON (`persona create --stdin`, `catalog create --stdin`), 
 |---|---|---|---|
 | `model` | Alias, full model ID or `inherit` | Model ID | `inherit`, `flash` or `pro` |
 | `tools` (permitted tools) | Only these; accepts `Bash(git log *)` and `mcp__server__*` | Not supported | Exact names; see below |
-| `disallowedTools` (all but these) | Yes, bare tool names | Not supported | Not supported |
+| `disallowedTools` (all but these) | Yes: bare tool names, `mcp__server` or `mcp__*`; no parentheses | Not supported | Not supported |
 
 - Unsupported combinations are rejected instead of being ignored. AgentEnv checks the format, not whether a model or tool exists: a wrong Antigravity tool name can hang the subagent.
 - Antigravity receives `tools` as its permitted-tools list. AgentEnv has not verified that this removes Antigravity's default tools, so do not rely on it as a restriction.

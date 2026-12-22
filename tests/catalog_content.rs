@@ -6,7 +6,9 @@ use regex::Regex;
 use serde_json::json;
 use tempfile::TempDir;
 
-use agent_env::engine::catalog::{load_catalog, read_catalog_overlay, upsert_profile, upsert_specialist};
+use agent_env::engine::catalog::{
+    apply_catalog_patch, load_catalog, read_catalog_overlay, upsert_profile, upsert_specialist,
+};
 use agent_env::engine::model::{
     Manifest, built_in_catalog, build_recipe, parse_frontmatter, validate_recipe_value,
 };
@@ -108,6 +110,19 @@ fn profiles_written_for_the_previous_release_still_load() {
         .unwrap_or_else(|e| panic!("{persona}: {e}"));
     }
     load_catalog(tmp.path(), &base).unwrap();
+}
+
+#[test]
+fn catalog_patch_can_clear_a_built_in_restriction() {
+    let tmp = TempDir::new().unwrap();
+    let base = built_in_catalog();
+    let clear = json!({"disallowedTools": {"claude": null}});
+    let patch = json!({"schema": 1, "specialists": {"architecture-reviewer": clear}});
+    apply_catalog_patch(tmp.path(), &base, &patch).unwrap();
+    let saved = read_catalog_overlay(tmp.path()).unwrap().unwrap();
+    assert_eq!(saved["specialists"]["architecture-reviewer"], clear);
+    let settings = &load_catalog(tmp.path(), &base).unwrap().specialists["architecture-reviewer"].settings;
+    assert!(settings.disallowed_tools.is_empty());
 }
 
 #[test]
