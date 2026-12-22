@@ -503,8 +503,8 @@ fn merge_scope(
         },
     )?;
     for skill in &mut scope.skills {
-        // A skill that is declared by name takes its loading policy from there.
-        if let Some(d) = declared.iter().find(|d| d.name == skill.name && d.git.is_none()) {
+        // A declared skill takes its loading policy from there, whichever branch's entry was used.
+        if let Some(d) = declared.iter().find(|d| d.name == skill.name && has_source(skill, d)) {
             skill.policy = d.policy.clone();
         }
     }
@@ -752,7 +752,16 @@ fn merged_recipe(
     };
     let value = serde_json::to_value(&recipe).map_err(|e| ShellError::runtime(e.to_string()))?;
     let lock = seal_lock(stable_key(&known)?, Some(value), BTreeMap::new())?;
-    let resolved = resolve_recipe(catalog, manifest, &lock, false, false, Some(&known))?;
+    let resolved = resolve_recipe(catalog, manifest, &lock, false, false, Some(&known)).map_err(|e| match e {
+        // The usual advice is a command that cannot run before the lock is rebuilt.
+        ShellError::Runtime { message, .. } if message.starts_with("External skill conflicts") => {
+            ShellError::runtime_with_help(
+                message,
+                format!("The profile provides another version. Remove the skill or the profile from {SHARED_PATH}, then run {REBUILD} again"),
+            )
+        }
+        other => other,
+    })?;
     Ok(Recipe { skill_layout, ..resolved })
 }
 

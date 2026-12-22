@@ -2234,3 +2234,66 @@ fn rebuild_lock_loads_a_skill_as_its_profile_says_once_its_declaration_is_gone()
         cli(home.path(), root, &["apply", "--check"]).success();
     }
 }
+
+#[test]
+fn rebuild_lock_loads_a_declared_git_skill_as_declared_in_both_directions() {
+    let up = Upstream::new();
+    let mut cat = offline_catalog();
+    let source = serde_json::json!({ "repo": "example/skills", "revision": up.head(), "path": "skills/ext" });
+    cat.skills.insert(
+        "ext".to_string(),
+        serde_json::from_value(serde_json::json!({ "name": "ext", "policy": "auto", "git": source })).unwrap(),
+    );
+    cat.profiles.get_mut("tech-spec").unwrap().skills.push("ext".to_string());
+    for declared_here in [false, true] {
+        let tmp = repo();
+        let root = tmp.path();
+        install(root, &cat, "rust");
+        commit(root, "base");
+        let change = |declare: bool| {
+            if !declare {
+                let sources = &mut up.sources();
+                install_project_profile(root, &cat, "tech-spec", ".", true, None, sources).unwrap();
+                return;
+            }
+            let args = InstallExternalSkillArgs {
+                repo: "example/skills",
+                skill: "ext",
+                source_path: "skills/ext",
+                revision: Some(&up.head()),
+                path: ".",
+                manual: true,
+                local: false,
+                no_hooks: true,
+            };
+            install_external_skill(root, &cat, args, &mut up.sources()).unwrap();
+        };
+        git(root, &["checkout", "-q", "-b", "other"]);
+        change(!declared_here);
+        commit(root, "theirs");
+        git(root, &["checkout", "-q", "main"]);
+        change(declared_here);
+        commit(root, "ours");
+        assert!(!try_git(root, &["merge", "other"]).0);
+        rebuild(root, &cat, &mut up.sources()).unwrap();
+        let text = read(root, ".agents/skills/ext/SKILL.md");
+        assert!(text.contains("disable-model-invocation: true"), "{text}");
+        assert_clean(root, &cat);
+    }
+
+    // A declaration by hand that no profile version fits is explained with a step that works.
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &cat, "rust");
+    commit(root, "base");
+    let mut manifest: Value = serde_json::from_str(&read(root, SHARED_PATH)).unwrap();
+    manifest["components"]["."] = serde_json::json!(["tech-spec"]);
+    manifest["skills"] = serde_json::json!([
+        { "name": "ext", "policy": "manual", "path": ".", "git": source }
+    ]);
+    write(root, SHARED_PATH, &manifest.to_string());
+    let err = rebuild(root, &cat, &mut up.sources()).err().unwrap();
+    let ShellError::Runtime { message, help: Some(help) } = err else { panic!("{err}") };
+    assert!(message.contains("External skill conflicts with profile: ext"), "{message}");
+    assert!(help.contains(SHARED_PATH) && !help.contains("skill remove"), "{help}");
+}
