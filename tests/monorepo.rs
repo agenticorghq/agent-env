@@ -18,6 +18,7 @@ use agent_env::engine::project::{
 };
 use agent_env::engine::render::{compile_repo, seal_lock};
 use agent_env::engine::sources::Sources;
+use agent_env::shell::error::ShellError;
 use agent_env::shell::fs_tx::format_json_pretty;
 
 fn repo(components: &[&str]) -> TempDir {
@@ -306,12 +307,13 @@ fn a_kept_file_stops_its_skill_from_moving_away() {
         // The choice also counts when it is made in the same command, or was made before.
         for choice in [resolution(root, Some(&[]), None), Resolution::default()] {
             let err = apply(true, choice).err().unwrap().to_string();
-            assert!(err.contains(old) && err.contains("moves to .agents/skills/svelte-5"), "{err}");
+            assert!(err.contains(old) && err.contains(&format!("{old} -> {new}")), "{err}");
             assert_eq!(fs::read_to_string(root.join(old)).unwrap(), "Mine.\n");
             assert!(!holds_files(&root.join(".agents/skills")));
         }
         if drop_it {
-            apply(true, resolution(root, None, Some(&[old]))).unwrap();
+            fs::remove_file(root.join(old)).unwrap();
+            apply(true, Resolution::default()).unwrap();
             assert_ne!(fs::read_to_string(root.join(new)).unwrap(), "Mine.\n");
         } else {
             fs::create_dir_all(root.join(new).parent().unwrap()).unwrap();
@@ -343,7 +345,7 @@ fn a_kept_file_stops_components_from_getting_their_own_copies() {
     };
     let err = apply_project(root, &cat, opts, &mut Sources::default()).err().unwrap().to_string();
     assert!(
-        err.contains("apps/admin/.agents/skills/svelte-5 and apps/web/.agents/skills/svelte-5"),
+        err.contains(&format!("{file} -> apps/admin/{file} and apps/web/{file}")),
         "{err}"
     );
     assert_eq!(fs::read_to_string(root.join(file)).unwrap(), "Mine.\n");
@@ -409,5 +411,67 @@ fn rebuild_lock_does_not_migrate_an_older_layout() {
     assert!(lock(root)["recipe"].get("skillLayout").is_none());
     assert!(root.join("apps/web/.agents/skills/react-web-engineering/SKILL.md").is_file());
     assert!(!holds_files(&root.join(".agents/skills")));
+    assert!(check_project(root, &cat, false).unwrap().clean);
+}
+
+#[test]
+fn kept_files_from_several_components_are_moved_together() {
+    let tmp = repo(&["apps/web", "apps/admin"]);
+    let root = tmp.path();
+    let cat = inline_catalog();
+    install(root, &cat, "svelte", "apps/web");
+    install(root, &cat, "svelte", "apps/admin");
+    make_legacy(root, &cat);
+    let new = ".agents/skills/svelte-5/SKILL.md";
+    for path in ["apps/web", "apps/admin"] {
+        fs::write(root.join(path).join(new), format!("Mine in {path}.\n")).unwrap();
+    }
+    let apply = |update: bool, resolution: Resolution| {
+        let opts = ApplyProjectOptions { update, resolution, ..Default::default() };
+        apply_project(root, &cat, opts, &mut Sources::default())
+    };
+    apply(false, resolution(root, Some(&[]), None)).unwrap();
+    let Err(ShellError::Runtime { message, help: Some(help) }) = apply(true, Resolution::default()) else {
+        panic!("the update should stop");
+    };
+    assert!(message.contains(&format!("apps/admin/{new} -> {new}")), "{message}");
+    assert!(message.contains(&format!("apps/web/{new} -> {new}")), "{message}");
+    assert!(help.contains(&format!("More than one file belongs at {new}: combine")), "{help}");
+
+    // A file at the new place that is exactly what AgentEnv writes there is fine to name.
+    let plain = &cat.skills["svelte-5"].files.as_ref().unwrap()["SKILL.md"];
+    fs::create_dir_all(root.join(new).parent().unwrap()).unwrap();
+    fs::write(root.join(new), plain).unwrap();
+    for path in ["apps/web", "apps/admin"] {
+        fs::remove_file(root.join(path).join(new)).unwrap();
+    }
+    assert!(apply(true, resolution(root, Some(&["nonsense"]), None)).is_err());
+    apply(true, resolution(root, Some(&[new]), None)).unwrap();
+    assert!(check_project(root, &cat, false).unwrap().clean);
+}
+
+#[test]
+fn a_component_that_stops_sharing_a_kept_file_is_named() {
+    let tmp = repo(&["apps/web"]);
+    let root = tmp.path();
+    let mut cat = inline_catalog();
+    install(root, &cat, "svelte", ".");
+    install(root, &cat, "svelte", "apps/web");
+    let file = ".agents/skills/svelte-5/SKILL.md";
+    fs::write(root.join(file), "Mine.\n").unwrap();
+    edit_skill(&mut cat, "svelte-5");
+    let opts = ApplyProjectOptions {
+        resolution: resolution(root, Some(&[]), None),
+        refresh_shared: vec![("apps/web".to_string(), "svelte-5".to_string())],
+        ..Default::default()
+    };
+    let out = apply_project(root, &cat, opts, &mut Sources::default()).unwrap();
+    let own = format!("apps/web/{file}");
+    assert!(out.warning.unwrap().contains(&format!("{file} -> {own}")));
+    // The advice works.
+    fs::copy(root.join(file), root.join(&own)).unwrap();
+    let opts = ApplyProjectOptions { resolution: resolution(root, Some(&[&own]), None), ..Default::default() };
+    let out = apply_project(root, &cat, opts, &mut Sources::default()).unwrap();
+    assert!(out.warning.is_none());
     assert!(check_project(root, &cat, false).unwrap().clean);
 }

@@ -409,7 +409,10 @@ fn extra_skill_paths(
                 "Unsafe shared skill directory: {base}"
             )));
         }
-        walk_extras(root, base, &known, &mut extras)?;
+        // Notes in a local-only skill are the user's, and Git ignores them.
+        if !base.starts_with(".agents/.local/") {
+            walk_extras(root, base, &known, &mut extras)?;
+        }
     }
     Ok(extras)
 }

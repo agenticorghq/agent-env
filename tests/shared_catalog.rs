@@ -28,6 +28,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn conflicting_merge(repo: &Path) {
+    let merge = Command::new("git").args(["merge", "other"]).current_dir(repo).output().unwrap();
+    let text = String::from_utf8_lossy(&merge.stdout);
+    assert!(!merge.status.success() && text.contains("CONFLICT"), "{text}");
+}
+
 fn skill_md(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Test {name}\n---\n{body}\n")
 }
@@ -68,6 +74,8 @@ impl World {
         git(&world.path("catalog"), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
         world.publish("Acme stack", "Use integer cents.");
         git(&world.path("repo"), &["init", "-q"]);
+        git(&world.path("repo"), &["config", "user.name", "T"]);
+        git(&world.path("repo"), &["config", "user.email", "t@example.test"]);
         world
     }
 
@@ -381,8 +389,7 @@ fn rebuild_lock_combines_branches_that_use_a_shared_catalog() {
         git(&repo, &["checkout", "-q", &start]);
         w.ok("home-a", &["profile", "install", "backend", "--no-hooks"]);
         commit("ours");
-        let merge = Command::new("git").args(["merge", "other"]).current_dir(&repo).output().unwrap();
-        assert!(!merge.status.success());
+            conflicting_merge(&repo);
 
         // A teammate finishes the merge without the catalog's own repository.
         w.set_offline();
@@ -434,8 +441,7 @@ fn rebuild_lock_stops_when_both_branches_moved_the_shared_catalog() {
     let newest = w.publish("Acme stack", "Third.");
     w.ok("home-a", &["catalog", "update", "--no-hooks"]);
     commit("ours");
-    let merge = Command::new("git").args(["merge", "other"]).current_dir(&repo).output().unwrap();
-    assert!(!merge.status.success());
+    conflicting_merge(&repo);
 
     let before = fs::read_to_string(repo.join(".agents/env.json")).unwrap();
     let text = w.fails("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
@@ -468,8 +474,7 @@ fn rebuild_lock_combines_a_skill_added_by_name_with_a_profile_that_has_it() {
     git(&repo, &["checkout", "-q", &start]);
     w.ok("home-a", &["skill", "install", "billing-rules", "--manual", "--no-hooks"]);
     commit("ours");
-    let merge = Command::new("git").args(["merge", "other"]).current_dir(&repo).output().unwrap();
-    assert!(!merge.status.success());
+    conflicting_merge(&repo);
 
     w.ok("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
     w.ok("home-b", &["apply", "--check"]);

@@ -536,6 +536,40 @@ fn merge_scope(
         },
     )?;
 
+    let in_catalog = |list: Vec<String>, except: &[String]| -> Vec<String> {
+        list.into_iter()
+            .filter(|p| !except.contains(p) && catalog.profiles.contains_key(p))
+            .collect()
+    };
+    let dropped = |side: Option<&RecipeScope>| {
+        in_catalog(list(base, |s| &s.profiles), &list(side, |s| &s.profiles))
+    };
+    let (ours_dropped, theirs_dropped) = (dropped(ours), dropped(theirs));
+    let any_dropped = !(ours_dropped.is_empty() && theirs_dropped.is_empty());
+    // One branch may have lost something, with a profile or an update, that a profile from the
+    // other still needs. Keep the version which that branch had.
+    for side in [ours, theirs].into_iter().flatten() {
+        let before = if any_dropped { Vec::new() } else { list(base, |s| &s.profiles) };
+        let mut needing = in_catalog(side.profiles.clone(), &before);
+        needing.retain(|p| profiles.contains(p));
+        let brought = expand(catalog, &needing)?;
+        for skill in side.skills.iter().filter(|s| brought.skills.contains(&s.name)) {
+            if !scope.skills.iter().any(|s| s.name == skill.name) {
+                scope.skills.push(skill.clone());
+            }
+            if let (Some(merged), Some(own)) = (&mut scope.profile_skills, &side.profile_skills)
+                && let Some(policy) = own.get(&skill.name)
+            {
+                merged.entry(skill.name.clone()).or_insert_with(|| policy.clone());
+            }
+        }
+        for agent in side.agents.iter().filter(|a| brought.agents.contains(&a.name)) {
+            if !scope.agents.iter().any(|a| a.name == agent.name) {
+                scope.agents.push(agent.clone());
+            }
+        }
+    }
+
     // Each branch may have dropped one of two things that provided the same skill.
     let is_declared = |name: &str| declared.iter().any(|d| d.name == name);
     if profiles.is_empty() {
@@ -544,37 +578,21 @@ fn merge_scope(
         scope.skills.retain(|s| provided.contains_key(&s.name) || is_declared(&s.name));
     }
 
-    // One branch may have dropped a profile whose skills a profile from the other still needs.
-    let known = profiles.iter().all(|p| catalog.profiles.contains_key(p));
-    let dropped: Vec<String> = merge
-        .base
-        .as_ref()
-        .and_then(|b| b.manifest.as_ref())
-        .map(|m| declared_at(m, path).0)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| !profiles.contains(p))
-        .collect();
-    if !dropped.is_empty() && known {
-        let needed = expand(catalog, &profiles)?;
-        let in_catalog: Vec<String> =
-            dropped.into_iter().filter(|p| catalog.profiles.contains_key(p)).collect();
-        let gone = expand(catalog, &in_catalog)?;
-        let left_over = |gone: &[String], needed: &[String], name: &String| {
-            gone.contains(name) && !needed.contains(name)
+    // Both branches still had a skill or persona whose two profiles they dropped one each.
+    if !ours_dropped.is_empty() && !theirs_dropped.is_empty() {
+        let (a, b) = (expand(catalog, &ours_dropped)?, expand(catalog, &theirs_dropped)?);
+        let needed = expand(catalog, &in_catalog(profiles.clone(), &[]))?;
+        let skill_left = |n: &String| {
+            a.skills.contains(n) && b.skills.contains(n) && !needed.skills.contains(n)
         };
-        scope.agents.retain(|a| !left_over(&gone.agents, &needed.agents, &a.name));
+        let agent_left = |n: &String| {
+            a.agents.contains(n) && b.agents.contains(n) && !needed.agents.contains(n)
+        };
+        scope.agents.retain(|a| !agent_left(&a.name));
         if let Some(provided) = &mut scope.profile_skills {
-            provided.retain(|name, _| !left_over(&gone.skills, &needed.skills, name));
+            provided.retain(|name, _| !skill_left(name));
         }
-        scope.skills.retain(|s| {
-            is_declared(&s.name) || !left_over(&gone.skills, &needed.skills, &s.name)
-        });
-        let lacks_skill = needed.skills.iter().any(|n| !scope.skills.iter().any(|s| s.name == *n));
-        let lacks_agent = needed.agents.iter().any(|n| !scope.agents.iter().any(|a| a.name == *n));
-        if lacks_skill || lacks_agent {
-            return Ok(None);
-        }
+        scope.skills.retain(|s| is_declared(&s.name) || !skill_left(&s.name));
     }
     let complete = declared
         .iter()

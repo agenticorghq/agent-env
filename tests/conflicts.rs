@@ -1668,6 +1668,14 @@ fn every_kind_of_skill_treats_links_and_folders_inside_it_the_same_way() {
             let (refs, mine) = (format!("{base}/refs"), format!("{base}/refs/mine.md"));
             fs::remove_file(root.join(&refs)).unwrap();
             write(root, &mine, "Mine\n");
+            if kind == "local" {
+                // Notes in a local-only skill never get in the way.
+                put(root, &with_folder, None, None).unwrap();
+                assert_eq!(read(root, &mine), "Mine\n");
+                assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+                assert_clean(root, &cat);
+                continue;
+            }
             let err = put(root, &with_folder, None, None).err().unwrap();
             assert!(err.to_string().contains(&format!("{mine} (extra)")), "{kind}: {err}");
             put(root, &with_folder, all.filter(|_| keep), all.filter(|_| !keep)).unwrap();
@@ -1981,18 +1989,23 @@ fn a_broken_block_in_the_home_directory_is_named_as_such() {
 
 /// A machine whose own catalog has a profile per letter, each with one skill of that name.
 fn machine_catalog(home: &Path, versions: &[(&str, &str)]) {
+    let profiles: Vec<_> = versions.iter().map(|(name, _)| (*name, vec![*name])).collect();
+    machine_catalog_with(home, versions, &profiles);
+}
+
+fn machine_catalog_with(home: &Path, versions: &[(&str, &str)], profiles: &[(&str, Vec<&str>)]) {
     let skill = |(name, body): &(&str, &str)| {
         let text = format!("---\nname: s{name}\ndescription: Test\n---\n{body}\n");
         (format!("s{name}"), serde_json::json!({ "policy": "auto", "files": { "SKILL.md": text } }))
     };
-    let profile = |(name, _): &(&str, &str)| {
-        let skills = [format!("s{name}")];
+    let profile = |(name, skills): &(&str, Vec<&str>)| {
+        let skills: Vec<String> = skills.iter().map(|s| format!("s{s}")).collect();
         (format!("p{name}"), serde_json::json!({ "description": "Test", "skills": skills }))
     };
     let catalog = serde_json::json!({
         "schema": 1,
         "skills": versions.iter().map(skill).collect::<serde_json::Map<_, _>>(),
-        "profiles": versions.iter().map(profile).collect::<serde_json::Map<_, _>>(),
+        "profiles": profiles.iter().map(profile).collect::<serde_json::Map<_, _>>(),
     });
     write(home, ".agent-env/catalog.json", &catalog.to_string());
 }
@@ -2129,4 +2142,62 @@ fn skill_update_settles_edited_files_when_nothing_is_newer() {
         .stderr(predicate::str::contains("No conflicting file at: nonsense"));
     cli(home.path(), root, &["skill", "update", "--no-hooks", "--overwrite"]).success();
     assert!(!read(root, file).contains("My own line."));
+}
+
+#[test]
+fn rebuild_lock_keeps_a_skill_that_only_one_branch_stopped_needing() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    let skills = [("a", "A"), ("c", "C"), ("d", "D")];
+    machine_catalog_with(home.path(), &skills, &[("a", vec!["a", "c"]), ("q", vec!["a", "d"])]);
+    cli(home.path(), root, &["profile", "install", "pa", "--no-hooks"]).success();
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    cli(home.path(), root, &["profile", "install", "pq", "--no-hooks"]).success();
+    commit(root, "theirs");
+    git(root, &["checkout", "-q", "main"]);
+    machine_catalog_with(home.path(), &skills, &[("a", vec!["c"]), ("q", vec!["a", "d"])]);
+    cli(home.path(), root, &["update", "--no-hooks"]).success();
+    assert!(!root.join(".agents/skills/sa").exists());
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"]).success();
+    for skill in ["sa", "sc", "sd"] {
+        assert!(root.join(".agents/skills").join(skill).join("SKILL.md").exists(), "{skill}");
+    }
+    cli(home.path(), root, &["apply", "--check"]).success();
+}
+
+#[test]
+fn rebuild_lock_keeps_pinned_skills_that_a_newer_catalog_no_longer_lists() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    let skills = [("a", "A"), ("c", "C"), ("d", "D"), ("e", "E"), ("f", "F")];
+    machine_catalog_with(home.path(), &skills, &[("a", vec!["a", "c"]), ("q", vec!["a", "d"])]);
+    for profile in ["pa", "pq"] {
+        cli(home.path(), root, &["profile", "install", profile, "--no-hooks"]).success();
+    }
+    merge_after(home.path(), root, &[&["profile", "remove", "pa"]], &[&["skill", "install", "se"]]);
+    machine_catalog_with(home.path(), &skills, &[("a", vec!["a", "c"]), ("q", vec!["d", "f"])]);
+    cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"]).success();
+    for (skill, there) in [("sa", true), ("sc", false), ("sd", true), ("se", true), ("sf", false)] {
+        assert_eq!(root.join(".agents/skills").join(skill).join("SKILL.md").exists(), there, "{skill}");
+    }
+    cli(home.path(), root, &["apply", "--check"]).success();
+}
+
+#[test]
+fn notes_in_a_local_only_skill_are_left_alone() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    machine_catalog(home.path(), &[("a", "A")]);
+    cli(home.path(), root, &["skill", "install", "sa", "--local", "--no-hooks"]).success();
+    let base = fs::canonicalize(root.join(".agents/skills/agent-env-local-sa")).unwrap();
+    write(&base, "notes.md", "Private\n");
+    cli(home.path(), root, &["apply", "--check"]).success();
+    cli(home.path(), root, &["apply", "--no-hooks", "--overwrite"]).success();
+    assert_eq!(read(&base, "notes.md"), "Private\n");
 }

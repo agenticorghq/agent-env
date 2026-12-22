@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::conflicts::{
-    Conflict, ConflictKind, Decision, Resolution, SavedCopies, conflict_error, mark_kept,
-    unchanged,
+    Conflict, ConflictKind, Decision, OnDisk, Resolution, SavedCopies, conflict_error, mark_kept,
+    on_disk, unchanged,
 };
 use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::lock_recovery::{has_conflict_markers, recover_shared_lock};
@@ -787,15 +787,17 @@ fn installed_recipe(lock: &Lock) -> Vec<Recipe> {
     lock.recipe.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()
 }
 
-/// A kept file only has an effect where its skill is installed, so stop when the skill moves away.
+/// A kept file only has an effect where its skill is installed. Stop when the skill moves away, and
+/// return a note when only some of the components that shared the file get their own copy.
 fn check_kept_homes(
+    root: &Path,
     kept: &[String],
     before: &[Recipe],
     after: &Recipe,
     local: bool,
-) -> Result<(), ShellError> {
+) -> Result<Option<String>, ShellError> {
     if kept.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut used = BTreeSet::new();
     for scope in &after.scopes {
@@ -803,7 +805,7 @@ fn check_kept_homes(
             used.extend(skill_places(after, scope, skill, local)?);
         }
     }
-    let mut moves: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut places: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for recipe in before {
         for scope in &recipe.scopes {
             let Some(new_scope) = after.scopes.iter().find(|s| s.path == scope.path) else { continue };
@@ -811,35 +813,65 @@ fn check_kept_homes(
                 let Some(new) = new_scope.skills.iter().find(|s| s.name == skill.name) else { continue };
                 let old_places = skill_places(recipe, scope, skill, local)?;
                 let new_places = skill_places(after, new_scope, new, local)?;
-                for (old, new) in old_places.into_iter().zip(new_places) {
-                    if !used.contains(&old) {
-                        moves.entry(old).or_default().insert(new);
-                    }
+                for (old, new) in old_places.into_iter().zip(new_places).filter(|(o, n)| o != n) {
+                    places.entry(old).or_default().insert(new);
                 }
             }
         }
     }
+    let mut leaving = Vec::new();
+    let mut shared = Vec::new();
+    let mut targets = BTreeSet::new();
+    let mut combine = BTreeSet::new();
     for path in kept {
-        for (old, new) in &moves {
+        for (old, new) in &places {
             let Some(rest) = path.strip_prefix(old.as_str()) else { continue };
             if !rest.is_empty() && !rest.starts_with('/') {
                 continue;
             }
-            let targets: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
-            return Err(ShellError::runtime_with_help(
-                format!(
-                    "You keep your own {path}, but its skill moves to {}, so nothing was changed",
-                    new.iter().cloned().collect::<Vec<_>>().join(" and ")
-                ),
-                format!(
-                    "To keep your version, move it to {} and run the same command again with `--keep {}`. To drop it, add `--overwrite {path}` (AgentEnv saves a copy first).",
-                    targets.join(" and "),
-                    targets.join(" ")
-                ),
-            ));
+            let to: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
+            let line = format!("{path} -> {}", to.join(" and "));
+            if used.contains(old) {
+                shared.push(line);
+                continue;
+            }
+            leaving.push(line);
+            for target in to {
+                let taken = kept.contains(&target)
+                    || matches!(on_disk(root, &target)?, OnDisk::Directory | OnDisk::Entry(Some(_)));
+                if taken || targets.contains(&target) {
+                    combine.insert(target.clone());
+                }
+                targets.insert(target);
+            }
         }
     }
-    Ok(())
+    if !leaving.is_empty() {
+        let mut help = format!(
+            "To keep your version, move each file to its new place and run the same command again with `--keep {}`.",
+            targets.into_iter().collect::<Vec<_>>().join(" ")
+        );
+        if !combine.is_empty() {
+            help.push_str(&format!(
+                " More than one file belongs at {}: combine them there instead of replacing one with the other.",
+                combine.into_iter().collect::<Vec<_>>().join(" and ")
+            ));
+        }
+        help.push_str(" To use AgentEnv's version instead, delete yours.");
+        return Err(ShellError::runtime_with_help(
+            format!(
+                "Nothing was changed, because files that you keep would no longer be used where their skill moves: {}",
+                leaving.join(", ")
+            ),
+            help,
+        ));
+    }
+    Ok((!shared.is_empty()).then(|| {
+        format!(
+            "NOTE: Some components now have their own copy of a skill, without the changes in the file that you keep: {}. To use your version there too, copy it and run `agent-env apply --keep <new path>`.",
+            shared.join(", ")
+        )
+    }))
 }
 
 pub struct ApplyOutput {
@@ -997,7 +1029,20 @@ pub fn apply_project(
         sp.moved_directories.into_iter().chain(lp.moved_directories).collect();
     candidates.extend(conflicts.iter().map(|c| c.path.clone()));
     candidates.extend(kept.iter().chain(&replaced).cloned());
-    let unmatched = resolution.unmatched(&candidates);
+    let mut unmatched = resolution.unmatched(&candidates);
+    // A file that was put where AgentEnv is about to write may already be what it would write.
+    let arriving: BTreeSet<String> = sw
+        .keys()
+        .filter(|p| !shared_prior.files.contains_key(*p) && !sp.operations.iter().any(|o| o.path == **p))
+        .chain(lw.keys().filter(|p| {
+            !local_prior.files.contains_key(*p) && !lp.operations.iter().any(|o| o.path == **p)
+        }))
+        .cloned()
+        .collect();
+    if !unmatched.is_empty() {
+        let missing = resolution.unmatched(&arriving);
+        unmatched.retain(|p| missing.contains(p));
+    }
     if !unmatched.is_empty() {
         let known: Vec<String> = candidates.into_iter().take(10).collect();
         return Err(ShellError::runtime_with_help(
@@ -1016,8 +1061,14 @@ pub fn apply_project(
     if !conflicts.is_empty() {
         return Err(conflict_error(&conflicts, can_diff(&conflicts)));
     }
-    check_kept_homes(&kept, &shared_before, &sr, false)?;
-    check_kept_homes(&kept, &local_before, &lr, true)?;
+    let notes: Vec<String> = [
+        check_kept_homes(root, &kept, &shared_before, &sr, false)?,
+        check_kept_homes(root, &kept, &local_before, &lr, true)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
     let kept_lines: Vec<String> = kept.iter().map(|p| format!("[=] {p} (kept yours)")).collect();
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(sp.operations);
@@ -1099,7 +1150,7 @@ pub fn apply_project(
             file_lines,
             plugin_lines,
             summary,
-            warning: None,
+            warning: note,
             hook_line: None,
         });
     }
@@ -1188,7 +1239,7 @@ pub fn apply_project(
             Some(note) => format!("{applied}\n{note}"),
             None => applied.to_string(),
         },
-        warning: None,
+        warning: note,
         hook_line: None,
     })
 }
@@ -1298,7 +1349,9 @@ pub fn apply_project_with_hooks(
     let readable = !(dry_run && options.rebuild_lock);
     let mut out = apply_project(root, catalog, options, sources)?;
     if readable {
-        out.warning = shadow_warning(&shadowed_skills(root, catalog)?);
+        let shadowed = shadow_warning(&shadowed_skills(root, catalog)?);
+        let warnings: Vec<String> = out.warning.take().into_iter().chain(shadowed).collect();
+        out.warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
     }
     if dry_run || no_hooks {
         return Ok(out);
