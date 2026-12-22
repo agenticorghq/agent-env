@@ -194,3 +194,16 @@ fn format_exit_error(args: &[&str], status: std::process::ExitStatus, stderr: &[
     };
     ShellError::runtime(format!("{label} failed{detail}{suffix}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_non_ascii_errors_are_cut_between_characters() {
+        let status = std::process::ExitStatus::from_raw(1 << 8);
+        let stderr = format!("{}x", "é".repeat(1000));
+        let err = format_exit_error(&["git"], status, stderr.as_bytes()).to_string();
+        assert!(err.ends_with("éx"));
+    }
+}

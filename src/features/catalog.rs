@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -6,12 +8,78 @@ use crate::engine::catalog::{
     remove_catalog_entry,
 };
 use crate::engine::global::global_root;
-use crate::engine::model::{built_in_catalog, validate_id};
+use crate::engine::model::{GitSource, built_in_catalog, validate_id};
+use crate::engine::project::read_project;
+use crate::engine::shared_catalog::{
+    CatalogChange, describe, newest_pin, not_pinned, pin_catalog, resolve_catalog_request,
+    unpin_catalog,
+};
+use crate::engine::skills::SkillRequest;
+use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_active_catalog, read_stdin_json, refresh_completion_caches};
+use crate::features::{
+    load_active_catalog, load_listing_catalog, load_saved_repo_catalog, print_apply_output,
+    read_stdin_json, refresh_completion_caches, require_git_root,
+};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::format_json_pretty;
+
+const USE_EXAMPLES: &str = "Examples:
+  agent-env catalog use acme/agent-catalog
+  agent-env catalog use acme/platform --source-path tools/agents --ref stable
+  agent-env catalog use git@gitlab.example.com:acme/agent-catalog.git";
+
+#[derive(Debug, Args)]
+pub struct PinVersionArgs {
+    /// Branch or tag to follow on `catalog update` (default: the default branch)
+    #[arg(long = "ref", value_name = "branch|tag")]
+    pub git_ref: Option<String>,
+
+    /// Exact commit SHA; without --ref, updates stay on this commit
+    #[arg(long, value_name = "sha")]
+    pub revision: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ChangeArgs {
+    /// Preview the changes without changing any file
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip post-apply Gortex tracking hook
+    #[arg(long)]
+    pub no_hooks: bool,
+}
+
+impl ChangeArgs {
+    fn change(&self) -> CatalogChange {
+        CatalogChange {
+            dry_run: self.dry_run,
+            no_hooks: self.no_hooks,
+        }
+    }
+}
+
+fn pin(
+    ctx: &mut ExecutionContext,
+    root: &Path,
+    source: GitSource,
+    change: &ChangeArgs,
+    sources: &mut Sources,
+) -> Result<(), CliError> {
+    let overlay = read_catalog_overlay(&global_root()?)?;
+    let base = built_in_catalog();
+    let label = describe(&source);
+    let out = pin_catalog(root, &base, overlay.as_ref(), source, &change.change(), sources)?;
+    print_apply_output(ctx, &out)?;
+    if !change.dry_run && !ctx.quiet {
+        ctx.println_out(&format!(
+            "This repository uses the shared catalog {label}. Commit .agents/ so teammates get it."
+        ))?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Args)]
 pub struct CatalogArgs {
@@ -33,7 +101,44 @@ pub enum CatalogCmd {
     },
 
     /// Show the current ~/.agent-env/catalog.json overlay
-    Show,
+    Show {
+        /// Show the shared catalog that this repository uses instead
+        #[arg(long)]
+        shared: bool,
+    },
+
+    /// Use a team catalog in this repository, pinned to a commit
+    #[command(after_help = USE_EXAMPLES)]
+    Use {
+        /// GitHub owner/repo, Git URL, or the web page of the folder that has catalog.json
+        #[arg(value_name = "owner/repo|url")]
+        source: String,
+
+        /// Folder of catalog.json inside the repository (default: the root)
+        #[arg(long, value_name = "dir")]
+        source_path: Option<String>,
+
+        #[command(flatten)]
+        version: PinVersionArgs,
+
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+
+    /// Move this repository to the newest version of its shared catalog
+    Update {
+        #[command(flatten)]
+        version: PinVersionArgs,
+
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
+
+    /// Stop using a shared catalog; installed profiles stay as they are
+    Unuse {
+        #[command(flatten)]
+        change: ChangeArgs,
+    },
 
     /// Remove a custom entry from ~/.agent-env/catalog.json
     Remove {
@@ -70,10 +175,61 @@ pub fn run(ctx: &mut ExecutionContext, args: &CatalogArgs) -> Result<(), CliErro
             }
             Ok(())
         }
-        CatalogCmd::Show => {
+        CatalogCmd::Show { shared: true } => {
+            let catalog = load_listing_catalog()?;
+            let saved = &catalog.shared.as_ref().ok_or_else(not_pinned)?.saved;
+            if ctx.json {
+                ctx.write_json(saved)?;
+            } else {
+                ctx.println_out(format_json_pretty(saved)?.trim_end())?;
+            }
+            Ok(())
+        }
+        CatalogCmd::Use {
+            source,
+            source_path,
+            version,
+            change,
+        } => {
+            let root = require_git_root()?;
+            let mut sources = Sources::default();
+            let request = SkillRequest {
+                source,
+                source_path: source_path.as_deref(),
+                git_ref: version.git_ref.as_deref(),
+                revision: version.revision.as_deref(),
+                skill: None,
+            };
+            let source = resolve_catalog_request(&request, &sources)?;
+            pin(ctx, &root, source, change, &mut sources)
+        }
+        CatalogCmd::Update { version, change } => {
+            let root = require_git_root()?;
+            let mut sources = Sources::default();
+            let current = read_project(&root)?.shared.catalog.ok_or_else(not_pinned)?;
+            let next = newest_pin(
+                &current,
+                version.git_ref.as_deref(),
+                version.revision.as_deref(),
+                &sources,
+            )?;
+            if next == current && !ctx.quiet {
+                ctx.note("The shared catalog is already at the newest version it follows.");
+            }
+            pin(ctx, &root, next, change, &mut sources)
+        }
+        CatalogCmd::Unuse { change } => {
+            let root = require_git_root()?;
+            let catalog = load_saved_repo_catalog(&root)?;
+            let out =
+                unpin_catalog(&root, &catalog, &change.change(), &mut Sources::default())?;
+            print_apply_output(ctx, &out)?;
+            Ok(())
+        }
+        CatalogCmd::Show { shared: false } => {
             let overlay = read_catalog_overlay(&global_root()?)?;
             if ctx.json {
-                let val = overlay.unwrap_or_else(|| json!({}));
+                let val = overlay.unwrap_or_else(|| json!({ "schema": 1 }));
                 ctx.write_json(&val)?;
                 return Ok(());
             }

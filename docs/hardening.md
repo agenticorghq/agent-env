@@ -14,6 +14,8 @@ This document records AgentEnv's reconciliation invariants, failure recovery gua
 | F08 Update rollback | Installer and updater share candidate startup checks, private update lock, durable recovery, previous-binary backup and post-activation rollback. | Bad candidate, bad checksum, successful activation, post-activation failure, failed restore, tampered backup, interrupted activation; actual compiled installer smoke |
 | F09 Manifest precedence | Prefer `.antigravity-plugin/plugin.json` over root metadata. | Multi-provider package fixture |
 | F10 Restored block ownership | A block recreated by AgentEnv is owned, while unrelated text remains untouched. | Observed/deleted/restored/removed cycle |
+| Source access | Requests run first without credentials. Only the settings that reach or authenticate to a host are then taken from the user's Git configuration; hooks, aliases and unscoped `extraHeader` are not. `GH_TOKEN`/`GITHUB_TOKEN` go to github.com only. Sources with passwords, `http://` or `file://` are rejected. A user's own catch-all credential helper still answers for any host a manifest names. | Source validation, settings filter, attempt order |
+| Personal skills | Machine copies of skills that profiles install stay outside discovery; other clashes are reported. | Machine apply layout, warning in `apply`, `apply --check` and `info` |
 | Gortex setup | Every mutating CLI command uses the same apply-and-setup path. | Profile setup and ordinary apply call the same hook |
 
 These cases live in `tests/plugin_safety.rs`, `tests/reconciliation_safety.rs` and `tests/engine_hardening.rs`, except the installer smoke check (`scripts/installer-smoke.ts`).
