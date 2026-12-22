@@ -589,6 +589,45 @@ struct PendingJournal {
     schema: u32,
     root: String,
     operations: Vec<Op>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<Move>,
+}
+
+/// A directory that has to leave its place before the operations run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
+}
+
+impl Move {
+    fn is_directory(root: &Path, rel: &str) -> Result<bool, ShellError> {
+        Ok(lstat(&safe_path(root, rel)?)?.is_some_and(|m| m.is_dir()))
+    }
+
+    fn run(&self, root: &Path) -> Result<(), ShellError> {
+        if !Self::is_directory(root, &self.from)? {
+            return Err(ShellError::runtime(format!("Concurrent edit: {}", self.from)));
+        }
+        let target = safe_path(root, &self.to)?;
+        if let Some(parent) = target.parent() {
+            mkdir_p(parent, Some(0o700))?;
+        }
+        fs::rename(safe_path(root, &self.from)?, target)?;
+        Ok(())
+    }
+
+    fn undo(&self, root: &Path) -> Result<(), ShellError> {
+        let original = safe_path(root, &self.from)?;
+        if lstat(&original)?.is_some() || !Self::is_directory(root, &self.to)? {
+            return Ok(());
+        }
+        if let Some(parent) = original.parent() {
+            mkdir_p(parent, None)?;
+        }
+        fs::rename(safe_path(root, &self.to)?, original)?;
+        Ok(())
+    }
 }
 
 pub fn transaction(
@@ -598,9 +637,20 @@ pub fn transaction(
     observations: &BTreeMap<String, Snapshot>,
     verify: impl FnOnce() -> Result<(), ShellError>,
 ) -> Result<(), ShellError> {
+    transaction_with_moves(root, state, ops, &[], observations, verify)
+}
+
+pub fn transaction_with_moves(
+    root: &Path,
+    state: &str,
+    ops: &[Op],
+    moves: &[Move],
+    observations: &BTreeMap<String, Snapshot>,
+    verify: impl FnOnce() -> Result<(), ShellError>,
+) -> Result<(), ShellError> {
     assert_snapshots(root, observations)?;
     check_pending(root, state)?;
-    for o in ops {
+    for o in ops.iter().filter(|o| !moves.iter().any(|m| m.from == o.path)) {
         if !same_snap(&snapshot(root, &o.path)?, &o.before) {
             return Err(ShellError::runtime(format!(
                 "Changed since planning: {}",
@@ -613,7 +663,7 @@ pub fn transaction(
         .filter(|o| !same_snap(&o.before, &o.after))
         .cloned()
         .collect();
-    if changes.is_empty() {
+    if changes.is_empty() && moves.is_empty() {
         return verify();
     }
     let unique_paths: BTreeSet<&str> = changes.iter().map(|o| o.path.as_str()).collect();
@@ -629,10 +679,14 @@ pub fn transaction(
             schema: 1,
             root: root.to_string_lossy().into_owned(),
             operations: changes.clone(),
+            moves: moves.to_vec(),
         },
     )?;
 
     let apply_res = (|| -> Result<(), ShellError> {
+        for m in moves {
+            m.run(root)?;
+        }
         for o in &changes {
             if !same_snap(&snapshot(root, &o.path)?, &o.before) {
                 return Err(ShellError::runtime(format!("Concurrent edit: {}", o.path)));
@@ -703,9 +757,18 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
             }
     }
 
+    for m in &journal.moves {
+        validate_relative(&m.from, false)?;
+        validate_relative(&m.to, false)?;
+    }
+
     let mut blocked: Vec<Op> = Vec::new();
     let mut revertible: Vec<Op> = Vec::new();
     for o in &journal.operations {
+        // The directory never left, so nothing was written in its place.
+        if journal.moves.iter().any(|m| m.from == o.path) && Move::is_directory(root, &o.path)? {
+            continue;
+        }
         let actual = match snapshot(root, &o.path) {
             Ok(s) => s,
             Err(_) => {
@@ -728,6 +791,10 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
         }
     }
 
+    for m in journal.moves.iter().rev() {
+        m.undo(root)?;
+    }
+
     if !blocked.is_empty() {
         let paths = blocked
             .iter()
@@ -741,6 +808,7 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
                 schema: 1,
                 root: root.to_string_lossy().into_owned(),
                 operations: blocked,
+                moves: journal.moves,
             },
         )?;
         let suffix = if reverted > 0 {

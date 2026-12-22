@@ -1,6 +1,6 @@
 //! What to do with files on disk that differ from what AgentEnv would write.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -61,7 +61,7 @@ pub struct Resolution {
     keep: Option<Vec<String>>,
     overwrite: Option<Vec<String>>,
     /// Generated files that a branch merge garbled; replaced unless the user names them.
-    regenerate: BTreeSet<String>,
+    regenerate: BTreeMap<String, Option<String>>,
 }
 
 /// Files inside plugin packages are validated as a whole, so a changed one cannot be kept.
@@ -114,13 +114,18 @@ impl Resolution {
         Ok(Self {
             keep,
             overwrite,
-            regenerate: BTreeSet::new(),
+            regenerate: BTreeMap::new(),
         })
     }
 
-    pub fn regenerating(mut self, paths: BTreeSet<String>) -> Self {
-        self.regenerate = paths;
+    pub fn regenerating(mut self, files: BTreeMap<String, Option<String>>) -> Self {
+        self.regenerate = files;
         self
+    }
+
+    /// The text to write an instruction block into, when the file on disk holds a conflict.
+    pub fn merged_text(&self, path: &str) -> Option<&str> {
+        self.regenerate.get(path)?.as_deref()
     }
 
     /// The most specific path wins; a flag without paths covers whatever is left.
@@ -137,7 +142,7 @@ impl Resolution {
             (Some(k), Some(o)) if k > o => Decision::Keep,
             (_, Some(_)) => Decision::Overwrite,
             (Some(_), None) => Decision::Keep,
-            (None, None) if self.regenerate.contains(path) => Decision::Overwrite,
+            (None, None) if self.regenerate.contains_key(path) => Decision::Overwrite,
             (None, None) if everything(&self.keep) => Decision::Keep,
             (None, None) if everything(&self.overwrite) => Decision::Overwrite,
             (None, None) => Decision::Ask,
@@ -208,6 +213,10 @@ pub fn mark_kept(
 ) -> Result<Lock, ShellError> {
     let mut lock = lock.clone();
     for (path, receipt) in &mut lock.files {
+        if resolution.merged_text(path).is_some() {
+            candidates.insert(path.clone());
+            continue;
+        }
         let was_kept = receipt.is_kept();
         let state = unchanged(root, path, receipt)?;
         // A restored or deleted file has no edit left to keep.
@@ -266,47 +275,24 @@ pub fn conflict_error(conflicts: &[Conflict], can_diff: bool) -> ShellError {
     )
 }
 
-/// Copies of what `--overwrite` replaces, kept outside Git under the state directory.
+/// Where what `--overwrite` replaces is kept, outside Git under the state directory.
 pub struct SavedCopies {
-    dir: String,
-    moved: Vec<String>,
+    pub dir: String,
 }
 
 impl SavedCopies {
     pub fn new(state: &str) -> Self {
         Self {
             dir: format!("{state}/replaced/{}", unique_suffix()),
-            moved: Vec::new(),
         }
-    }
-
-    pub fn dir(&self) -> &str {
-        &self.dir
     }
 
     pub fn copy(&self, root: &Path, path: &str, content: &Snapshot) -> Result<(), ShellError> {
-        replace(root, &format!("{}/{path}", self.dir), content, Some(0o700))
+        replace(root, &self.location(path), content, Some(0o700))
     }
 
-    pub fn move_directory(&mut self, root: &Path, path: &str) -> Result<(), ShellError> {
-        let target = safe_path(root, &format!("{}/{path}", self.dir))?;
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(safe_path(root, path)?, target)?;
-        self.moved.push(path.to_string());
-        Ok(())
-    }
-
-    /// Put moved directories back after a failed apply.
-    pub fn restore_directories(&self, root: &Path) -> Result<(), ShellError> {
-        for path in self.moved.iter().rev() {
-            let original = safe_path(root, path)?;
-            if lstat(&original)?.is_none() {
-                fs::rename(safe_path(root, &format!("{}/{path}", self.dir))?, original)?;
-            }
-        }
-        Ok(())
+    pub fn location(&self, path: &str) -> String {
+        format!("{}/{path}", self.dir)
     }
 }
 

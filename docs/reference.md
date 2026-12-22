@@ -176,9 +176,12 @@ agent-env apply --rebuild-lock
 git add -A && git commit
 ```
 
-This combines the declarations of both branches, reuses the versions that each branch had pinned, and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge was committed, and on a lock that was damaged some other way.
+This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way.
 
-It stops and asks you to decide when both branches changed the same skill or plugin, or when there is a conflict in your own text around the AgentEnv block. Generated files that Git had combined are saved under `.agents/.state/replaced/` before they are replaced.
+- It stops when both branches changed the same declared skill or plugin, when the conflict is in your own text or in a file you edited, or when the other branch's lock is damaged. The message says what to do.
+- If both branches ran `update` and got different versions, it uses the current branch's and lists them. Run `agent-env update` afterwards for the latest.
+- If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
+- Generated files that Git had combined are replaced without asking when both branches held exactly what AgentEnv wrote. Copies go to `.agents/.state/replaced/`.
 
 ## Shell completion
 

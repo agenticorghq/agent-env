@@ -29,9 +29,9 @@ use crate::engine::sources::{Sources, head, repo_git};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::fs_tx::{
-    Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
+    Move, Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
     lstat, parse_json_file, read_json_or, safe_path, same_path, same_snap, snap_text, snapshot,
-    transaction, validate_relative, with_lock,
+    transaction_with_moves, validate_relative, with_lock,
 };
 
 pub const SHARED_PATH: &str = ".agents/env.json";
@@ -591,7 +591,7 @@ pub fn apply_project(
         assert_snapshots(root, exp)?;
     }
     let recovered = if options.rebuild_lock {
-        Some(recover_shared_lock(root, catalog)?)
+        Some(recover_shared_lock(root, catalog, &options.resolution)?)
     } else {
         None
     };
@@ -603,7 +603,12 @@ pub fn apply_project(
         resolution = resolution.regenerating(r.regenerate);
         recovery_summary = Some(r.summary);
     }
-    let changes_declaration = options.shared.is_some() || options.local.is_some();
+    // `diff` compares with the saved recipe, so it cannot show conflicts with a new one.
+    let same_recipe = options.shared.is_none() && options.local.is_none() && !options.update;
+    let can_diff = |list: &[Conflict]| {
+        !options.rebuild_lock
+            && (same_recipe || list.iter().all(|c| c.kind == ConflictKind::Edited))
+    };
     let shared = options.shared.unwrap_or_else(|| current.shared.clone());
     let local = options.local.unwrap_or_else(|| current.local.clone());
     validate_manifest(&shared, false)?;
@@ -656,7 +661,7 @@ pub fn apply_project(
             return Err(if edits.is_empty() {
                 e
             } else {
-                conflict_error(&edits, true)
+                conflict_error(&edits, can_diff(&edits))
             });
         }
     };
@@ -702,8 +707,7 @@ pub fn apply_project(
         ));
     }
     if !conflicts.is_empty() {
-        let any_recorded = conflicts.iter().any(|c| c.kind != ConflictKind::Existing);
-        return Err(conflict_error(&conflicts, !changes_declaration || any_recorded));
+        return Err(conflict_error(&conflicts, can_diff(&conflicts)));
     }
     let kept_lines: Vec<String> = kept.iter().map(|p| format!("[=] {p} (kept yours)")).collect();
     let mut ops: Vec<Op> = Vec::new();
@@ -798,7 +802,7 @@ pub fn apply_project(
     assert_snapshots(root, &observations)?;
 
     let mut file_lines = Vec::new();
-    let mut saved = SavedCopies::new(REPO_STATE);
+    let saved = SavedCopies::new(REPO_STATE);
     with_lock(root, REPO_STATE, || {
         assert_snapshots(root, &observations)?;
         let removals: BTreeSet<String> = ops
@@ -822,8 +826,14 @@ pub fn apply_project(
         for o in ops.iter().filter(|o| replaced.contains(&o.path) && o.before.is_some()) {
             saved.copy(root, &o.path, &o.before)?;
         }
-        let moved_all = moved.iter().try_for_each(|p| saved.move_directory(root, p));
-        let applied = moved_all.and_then(|()| transaction(root, REPO_STATE, &ops, &file_inputs, || {
+        let moves: Vec<Move> = moved
+            .iter()
+            .map(|p| Move {
+                from: p.clone(),
+                to: saved.location(p),
+            })
+            .collect();
+        transaction_with_moves(root, REPO_STATE, &ops, &moves, &file_inputs, || {
             assert_workspace_payloads(root, &sr.plugins, &lr.plugins)?;
             if !drift(root, &shared_lock_obj)?.is_empty() {
                 return Err(ShellError::runtime(
@@ -836,11 +846,7 @@ pub fn apply_project(
                 ));
             }
             Ok(())
-        }));
-        if let Err(e) = applied {
-            saved.restore_directories(root)?;
-            return Err(e);
-        }
+        })?;
 
         prune_workspace_validations(root, &sr.plugins, &lr.plugins)?;
         for o in ops.iter().filter(|o| !same_snap(&o.before, &o.after)) {
@@ -858,7 +864,7 @@ pub fn apply_project(
     })?;
     file_lines.extend(kept_lines);
     if !replaced.is_empty() {
-        file_lines.push(format!("Your replaced files are saved in {}", saved.dir()));
+        file_lines.push(format!("Your replaced files are saved in {}", saved.dir));
     }
     let applied = "Repository desired state applied. Native sessions need reload/restart; live skill discovery not tested.";
 

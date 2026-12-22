@@ -328,23 +328,21 @@ pub fn in_file(err: ShellError, path: &str) -> ShellError {
     }
 }
 
-pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
-    let snap = snapshot(root, p)?;
-    let Some(entry) = snap else {
-        return Ok(None);
-    };
-    if r.kind == "block" {
-        if !matches!(entry, SnapshotEntry::File { .. }) {
-            return Err(ShellError::runtime(format!(
-                "Instruction file is not regular: {p}"
-            )));
+/// The hash that a receipt of this kind would record for the given content.
+pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, ShellError> {
+    match content {
+        Some(SnapshotEntry::File { .. }) if r.kind == "block" => {
+            Ok(block_range(&snap_text(content)?)?.map(|b| sha256_hex(b.raw.as_bytes())))
         }
-        let text = snap_text(&Some(entry))?;
-        return Ok(block_range(&text)
-            .map_err(|e| in_file(e, p))?
-            .map(|b| sha256_hex(b.raw.as_bytes())));
+        Some(_) if r.kind == "block" => {
+            Err(ShellError::runtime("Instruction file is not regular"))
+        }
+        _ => Ok(receipt_fingerprint(content)),
     }
-    Ok(receipt_fingerprint(&Some(entry)))
+}
+
+pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
+    receipt_hash(&snapshot(root, p)?, r).map_err(|e| in_file(e, p))
 }
 
 fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -356,6 +354,13 @@ fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Strin
             }
     }
     set.into_iter().collect()
+}
+
+fn unmanageable(path: &str, reason: &ShellError) -> ShellError {
+    ShellError::runtime_with_help(
+        format!("Cannot manage a file inside a skill: {path} ({reason})"),
+        "Move it out of the skill's folder and run the command again",
+    )
 }
 
 fn extra_skill_paths(
@@ -394,7 +399,7 @@ fn walk_extras(
     names.sort();
     for name in names {
         let p = format!("{rel_dir}/{name}");
-        let stat = lstat(&safe_path(root, &p)?)?
+        let stat = lstat(&safe_path(root, &p).map_err(|e| unmanageable(&p, &e))?)?
             .ok_or_else(|| ShellError::runtime(format!("File disappeared during inspection: {p}")))?;
         if stat.is_dir() && !stat.file_type().is_symlink() {
             walk_extras(root, &p, known, extras)?;
@@ -1156,7 +1161,10 @@ pub fn reconcile_with(
         let is_block = wanted.is_some_and(|w| w.block)
             || previous.is_some_and(|prev| prev.kind == "block");
         let replaces_link = is_block && matches!(before, Some(SnapshotEntry::Link { .. }));
-        let original = if is_block && before.is_some() && !replaces_link {
+        let merged_text = resolution.merged_text(&p);
+        let original = if let Some(text) = merged_text {
+            text.to_string()
+        } else if is_block && before.is_some() && !replaces_link {
             snap_text(&before)?
         } else {
             String::new()
@@ -1175,6 +1183,7 @@ pub fn reconcile_with(
             && !replaces_link;
 
         let edited = match previous {
+            Some(_) if merged_text.is_some() => true,
             Some(prev) => unchanged(root, &p, prev)? == Some(false),
             None => false,
         };
@@ -1339,9 +1348,11 @@ pub fn reconcile_with(
     for e in extra_skill_paths(root, &permitted, &desired_bases)? {
         extras.insert(e);
     }
-    for p in extras {
-        managed_path(&p, global)?;
-        let actual = snapshot(root, &p)?;
+    let moving: Vec<String> = out.moved_directories.iter().map(|d| format!("{d}/")).collect();
+    for p in extras.into_iter().filter(|p| !moving.iter().any(|d| p.starts_with(d))) {
+        let actual = managed_path(&p, global)
+            .and_then(|()| snapshot(root, &p))
+            .map_err(|e| unmanageable(&p, &e))?;
         match resolution.decide(&p) {
             Decision::Ask => {
                 out.conflicts.push(Conflict {

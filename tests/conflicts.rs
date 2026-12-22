@@ -10,7 +10,7 @@ use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use agent_env::engine::conflicts::{ConflictKind, Resolution, SavedCopies, render_diff};
+use agent_env::engine::conflicts::{ConflictKind, Resolution, render_diff};
 use agent_env::engine::model::{Catalog, GitSource, built_in_catalog};
 use agent_env::engine::project::{
     ApplyFlags, ApplyOutput, ApplyProjectOptions, InstallExternalSkillArgs, SHARED_LOCK,
@@ -20,6 +20,7 @@ use agent_env::engine::project::{
 use agent_env::engine::render::{BEGIN_MARKER, END_MARKER};
 use agent_env::engine::sources::Sources;
 use agent_env::shell::error::ShellError;
+use agent_env::shell::fs_tx::{Move, Op, link_snap, recover, transaction_with_moves};
 
 const RULES: &str = ".agents/skills/architecture-rules/SKILL.md";
 
@@ -415,15 +416,82 @@ fn a_skill_folder_in_the_claude_directory_can_be_kept_or_replaced() {
 }
 
 #[test]
-fn moved_directories_return_after_a_failed_apply() {
+fn moved_directories_return_after_a_failure_or_an_interruption() {
+    let dir = ".claude/skills/mine";
+    let file = ".claude/skills/mine/SKILL.md";
+    let state = ".agents/.state";
     let tmp = repo();
     let root = tmp.path();
-    write(root, ".claude/skills/mine/SKILL.md", "Mine\n");
-    let mut saved = SavedCopies::new(".agents/.state");
-    saved.move_directory(root, ".claude/skills/mine").unwrap();
-    assert!(!root.join(".claude/skills/mine").exists());
-    saved.restore_directories(root).unwrap();
-    assert_eq!(read(root, ".claude/skills/mine/SKILL.md"), "Mine\n");
+    write(root, file, "Mine\n");
+    let to = ".agents/.state/replaced/1/.claude/skills/mine";
+    let moves = [Move { from: dir.to_string(), to: to.to_string() }];
+    let ops = [Op { path: dir.to_string(), before: None, after: link_snap("../elsewhere") }];
+
+    let failed = transaction_with_moves(root, state, &ops, &moves, &BTreeMap::new(), || {
+        assert!(fs::symlink_metadata(root.join(dir)).unwrap().file_type().is_symlink());
+        Err(ShellError::runtime("forced"))
+    });
+    assert!(failed.err().unwrap().to_string().contains("forced; file transaction rolled back"));
+    assert_eq!(read(root, file), "Mine\n");
+
+    // Killed after the move, and killed before it.
+    let journal = serde_json::json!({
+        "schema": 1, "root": root, "operations": ops, "moves": moves,
+    });
+    for moved in [true, false] {
+        write(root, ".agents/.state/pending.json", &journal.to_string());
+        if moved {
+            fs::create_dir_all(root.join(to).parent().unwrap()).unwrap();
+            fs::rename(root.join(dir), root.join(to)).unwrap();
+        }
+        recover(root, state).unwrap();
+        assert_eq!(read(root, file), "Mine\n");
+        assert!(!root.join(".agents/.state/pending.json").exists());
+    }
+}
+
+#[test]
+fn a_directory_where_a_skill_file_belongs_can_be_replaced() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    write(root, &format!("{RULES}/odd"), "x\n");
+    install_with(root, &cat, "rust-backend", flags(root, None, Some(&[]))).unwrap();
+    assert!(read(root, RULES).contains("Body for"));
+    assert_eq!(fs::read_to_string(saved_copy(root, &format!("{RULES}/odd"))).unwrap(), "x\n");
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn a_skill_file_that_cannot_be_managed_says_what_to_do() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    write(root, ".agents/skills/architecture-rules/a\\b.md", "x\n");
+    let err = apply_with(root, &cat, Some(&[]), None).err().unwrap();
+    assert!(err.to_string().contains("a\\b.md"), "{err}");
+    assert!(help_of(err).contains("Move it out"));
+}
+
+#[test]
+fn diff_is_only_suggested_where_it_can_help() {
+    let tmp = repo();
+    let root = tmp.path();
+    let mut cat = offline_catalog();
+    write(root, RULES, "Mine\n");
+    write(root, ".agents/skills/architecture-rules/notes.md", "Notes\n");
+    let err = install_with(root, &cat, "rust-backend", true).err().unwrap();
+    assert!(!help_of(err).contains("agent-env diff"));
+
+    fs::remove_dir_all(root.join(".agents")).unwrap();
+    install(root, &cat, "rust-backend");
+    let files = cat.skills.get_mut("architecture-rules").unwrap().files.as_mut().unwrap();
+    files.insert("new.md".to_string(), "New\n".to_string());
+    write(root, ".agents/skills/architecture-rules/new.md", "Mine\n");
+    let err = update(root, &cat).err().unwrap();
+    assert!(err.to_string().contains("new.md (existing)"), "{err}");
+    assert!(!help_of(err).contains("agent-env diff"));
 }
 
 // --- Skills from Git ---
@@ -643,7 +711,7 @@ fn rebuild_lock_leaves_conflicts_in_the_users_own_text_alone() {
 
     let conflicted = read(root, "AGENTS.md");
     let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
-    assert!(err.to_string().contains("outside the AgentEnv block: AGENTS.md"), "{err}");
+    assert!(err.to_string().contains("Unresolved merge conflict in AGENTS.md"), "{err}");
     assert_eq!(read(root, "AGENTS.md"), conflicted);
 }
 
@@ -687,6 +755,223 @@ fn rebuild_lock_never_reuses_half_of_a_git_skill() {
     assert!(read(root, ".agents/skills/ext/SKILL.md").contains("Two."));
     assert!(root.join(".agents/skills/ext/refs/same.md").exists());
     assert_clean(root, &cat);
+}
+
+const PROTOCOL: &str = ".agents/skills/engineering-protocol/SKILL.md";
+
+/// A repository with one profile, and a branch `other` that only refreshed a skill to "Version two".
+fn updated_on_other() -> (TempDir, Catalog, Catalog) {
+    let (tmp, old) = (repo(), offline_catalog());
+    let root = tmp.path();
+    install(root, &old, "rust-backend");
+    commit(root, "base");
+    let mut new = old.clone();
+    set_body(&mut new, "engineering-protocol", "Version two.");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    update(root, &new).unwrap();
+    commit(root, "update");
+    git(root, &["checkout", "-q", "main"]);
+    (tmp, old, new)
+}
+
+fn install_at(root: &Path, cat: &Catalog, profile: &str, path: &str) {
+    write(root, &format!("{path}/README.md"), "App\n");
+    install_project_profile(root, cat, profile, path, true, None, &mut Sources::default()).unwrap();
+}
+
+#[test]
+fn rebuild_lock_keeps_an_update_from_the_other_branch() {
+    for command in ["merge", "squash", "rebase", "cherry-pick"] {
+        let (tmp, old, _) = updated_on_other();
+        let root = tmp.path();
+        install_at(root, &old, "react", "apps/web");
+        commit(root, "app");
+        let args: &[&str] = match command {
+            "merge" => &["merge", "other"],
+            "squash" => &["merge", "--squash", "other"],
+            "rebase" => &["rebase", "main", "other"],
+            _ => &["cherry-pick", "other"],
+        };
+        let (ok, text) = try_git(root, args);
+        assert!(!ok && text.contains("CONFLICT"), "{command}: {text}");
+
+        rebuild(root, &old, &mut Sources::default()).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert!(read(root, PROTOCOL).contains("Version two."), "{command}");
+        assert!(root.join("apps/web/.agents/skills").exists(), "{command}");
+        assert_clean(root, &old);
+
+        // Running it again changes nothing.
+        let lock = read(root, SHARED_LOCK);
+        rebuild(root, &old, &mut Sources::default()).unwrap();
+        assert_eq!(read(root, SHARED_LOCK), lock, "{command}");
+    }
+}
+
+#[test]
+fn rebuild_lock_uses_pinned_content_instead_of_the_active_catalog() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    let mut elsewhere = cat.clone();
+    set_body(&mut elsewhere, "engineering-protocol", "Version nine.");
+    elsewhere.profiles.remove("react");
+    rebuild(root, &elsewhere, &mut Sources::default()).unwrap();
+    assert_eq!(profiles(root), ["rust-backend", "react"]);
+    assert!(!read(root, PROTOCOL).contains("Version nine."));
+}
+
+#[test]
+fn rebuild_lock_says_when_both_branches_updated_the_same_skill() {
+    let (tmp, old, _) = updated_on_other();
+    let root = tmp.path();
+    let mut three = old.clone();
+    set_body(&mut three, "engineering-protocol", "Version three.");
+    update(root, &three).unwrap();
+    commit(root, "our update");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    let out = rebuild(root, &old, &mut Sources::default()).unwrap();
+    assert!(read(root, PROTOCOL).contains("Version three."));
+    assert!(out.summary.contains("HEAD's version was used: skill engineering-protocol"), "{}", out.summary);
+}
+
+#[test]
+fn rebuild_lock_does_not_replace_a_skill_the_user_wrote() {
+    let cat = offline_catalog();
+    let tmp = repo();
+    let root = tmp.path();
+    git(root, &["checkout", "-q", "-b", "other"]);
+    install(root, &cat, "rust-backend");
+    commit(root, "install");
+    git(root, &["checkout", "-q", "main"]);
+    write(root, RULES, "House style.\n");
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("Unresolved merge conflict in {RULES}")), "{err}");
+
+    git(root, &["checkout", "-q", "--ours", "--", RULES]);
+    git(root, &["add", RULES]);
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(RULES), "{err}");
+    let options = ApplyProjectOptions {
+        rebuild_lock: true,
+        resolution: flags(root, Some(&[RULES]), None).resolution,
+        ..Default::default()
+    };
+    apply_project(root, &cat, options, &mut Sources::default()).unwrap();
+    assert_clean(root, &cat);
+    remove_project_profile(root, &cat, "rust-backend", ".", true, &mut Sources::default()).unwrap();
+    assert_eq!(read(root, RULES), "House style.\n");
+}
+
+#[test]
+fn rebuild_lock_reports_an_edit_that_git_merged_into_an_update() {
+    let mut cat = offline_catalog();
+    let lines = |first: &str| format!("{first}\n\nA\n\nB\n\nC\n\nD\n\nLast");
+    set_body(&mut cat, "engineering-protocol", &lines("One"));
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &cat, "rust-backend");
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    let mut new = cat.clone();
+    set_body(&mut new, "engineering-protocol", &lines("Two"));
+    update(root, &new).unwrap();
+    commit(root, "update");
+    git(root, &["checkout", "-q", "main"]);
+    install(root, &cat, "react");
+    commit(root, "react");
+    edit(root, PROTOCOL);
+    commit(root, "hand edit");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    assert!(!read(root, PROTOCOL).contains("<<<<<<<"));
+
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{PROTOCOL} (edited)")), "{err}");
+    assert!(read(root, PROTOCOL).contains("My own line."));
+}
+
+#[test]
+fn rebuild_lock_refuses_to_guess_when_the_other_side_is_damaged() {
+    let cat = offline_catalog();
+    let tmp = repo();
+    let root = tmp.path();
+    git(root, &["checkout", "-q", "-b", "other"]);
+    install(root, &cat, "react");
+    write(root, SHARED_LOCK, &read(root, SHARED_LOCK).replacen("true", "false", 1));
+    commit(root, "damaged");
+    git(root, &["checkout", "-q", "main"]);
+    install(root, &cat, "rust-backend");
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("MERGE_HEAD"), "{err}");
+}
+
+#[test]
+fn rebuild_lock_finds_a_bad_merge_below_later_commits() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    git(root, &["checkout", "-q", "--ours", "--", "."]);
+    let manifest = read(root, SHARED_PATH).replace("\"rust-backend\"", "\"rust-backend\", \"react\"");
+    write(root, SHARED_PATH, &manifest);
+    write(root, SHARED_LOCK, "{}\n");
+    commit(root, "bad merge");
+    write(root, "later.txt", "later\n");
+    commit(root, "later");
+
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_clean(root, &cat);
+    for p in ["rust-backend", "react"] {
+        remove_project_profile(root, &cat, p, ".", true, &mut Sources::default()).unwrap();
+    }
+    assert_eq!(fs::read_dir(root.join(".agents/skills")).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[test]
+fn rebuild_lock_works_with_the_diff3_conflict_style() {
+    let cat = offline_catalog();
+    for house_rules in [None, Some("# House rules\n")] {
+        let tmp = repo();
+        let root = tmp.path();
+        git(root, &["config", "merge.conflictStyle", "diff3"]);
+        if let Some(text) = house_rules {
+            write(root, "AGENTS.md", text);
+            commit(root, "rules");
+        }
+        git(root, &["checkout", "-q", "-b", "other"]);
+        install(root, &cat, "react");
+        commit(root, "react");
+        git(root, &["checkout", "-q", "main"]);
+        install(root, &cat, "rust-backend");
+        commit(root, "rust");
+        assert!(!try_git(root, &["merge", "other"]).0);
+        rebuild(root, &cat, &mut Sources::default()).unwrap();
+        let agents = read(root, "AGENTS.md");
+        assert_eq!(agents.matches(BEGIN_MARKER).count(), 1, "{agents}");
+        assert!(!agents.contains("<<<<<<<") && !agents.contains("|||||||"), "{agents}");
+        assert!(agents.starts_with(house_rules.unwrap_or(BEGIN_MARKER)), "{agents}");
+        assert_clean(root, &cat);
+    }
+}
+
+#[test]
+fn text_that_shows_conflict_markers_is_not_a_conflict() {
+    let cat = offline_catalog();
+    let tmp = repo();
+    let root = tmp.path();
+    let example = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
+    write(root, "AGENTS.md", example);
+    install(root, &cat, "rust-backend");
+    write(root, RULES, &format!("{}{example}", read(root, RULES)));
+    apply_with(root, &cat, Some(&[]), None).unwrap();
+    commit(root, "kept");
+    let lock = read(root, SHARED_LOCK);
+    write(root, SHARED_LOCK, "{}");
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!(read(root, SHARED_LOCK), lock);
 }
 
 // --- Command line ---
