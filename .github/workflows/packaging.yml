@@ -102,7 +102,7 @@ jobs:
           export STUB="$stub" REPORT="$stub/report" PATH="$stub:$PATH"
           echo '[native receipt/config pending] project:demo missing or unverified' > "$REPORT"
           bash scripts/action-check.sh
-          for i in $(seq 1500); do echo "[missing] .agents/skills/demo/file-$i.md"; done >> "$REPORT"
+          for i in $(seq 20000); do echo "[missing] .agents/skills/demo/file-$i.md"; done >> "$REPORT"
           for _ in 1 2 3 4 5; do
             code=0
             bash scripts/action-check.sh > /dev/null || code=$?
