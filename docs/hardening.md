@@ -7,14 +7,16 @@ This document records AgentEnv's reconciliation invariants, failure recovery gua
 | F01 Missing declaration | A scope with a lock but no declaration is blocked. An intentionally empty declaration authorizes removal. | Shared and local missing-input tests |
 | F02 Concurrent edits | Capture exact initial inputs; recheck them and unchanged outputs under lock. CLI read/modify/write carries its original snapshots. | Edits during source preparation, unchanged outputs, and CLI mutation guard |
 | F03 Local content | Local payloads live under `.agents/.local`; reserved `agent-env-local-*` discovery links cannot collide with shared names. Entire local namespaces are ignored. Git exclusion updates are serialized. | New local notes stay untracked; shared skill staging in sibling worktree |
-| F04 Workspace validation | Validate a private complete staged tree before activation; retain failed/unverified results. Missing validator blocks activation. | Rejected candidate, rejected update, missing validator, prior package preservation |
-| F05 Native interruption | Durable per-plugin install/removal intents are read on retry. Only a pinned-content match plus the saved pre-install observation establishes ownership. | Interrupted post-install inventory, retry/removal, immediate retirement |
-| F06 Native identity | Reject native load errors. Compare native cache files with the actual same-repository plugin subtree at the pinned marketplace commit. Unknown/dynamic provenance remains unverified. | Matching observed, wrong-source observed, and load-error cases |
+| F04 Workspace validation | Validate a private complete staged tree before activation; retain failed/unverified results. Missing validator blocks activation. | Rejected candidate, rejected update, missing validator, validator that edits the candidate, unmanaged files, prior package preservation |
+| F05 Native interruption | Durable per-plugin install/removal intents are read on retry. Only a pinned-content match plus the saved pre-install observation establishes ownership. | Interrupted post-install inventory, failed or refused install command, missing receipt, interrupted removal, retry/removal, redeclaration, immediate retirement |
+| F06 Native identity | Reject native load errors. Compare native cache files with the actual same-repository plugin subtree at the pinned marketplace commit. Unknown/dynamic provenance remains unverified. | Matching observed, wrong-source observed, load-error, changed cache or pin, disabled plugin, other scopes, conflicting marketplace, and unverifiable source cases |
 | F07 Lock integrity | Validate recipe/receipt schemas; seal the complete recipe and file inventory. Legacy locks require a verified apply and cannot use incomplete cached bundle reuse. | Corruption, missing receipt, legacy complete rebuild |
-| F08 Update rollback | Installer and updater share candidate startup checks, private update lock, durable recovery, previous-binary backup and post-activation rollback. | Bad candidate, bad checksum, successful activation, post-activation failure, interrupted activation; actual compiled installer smoke |
+| F08 Update rollback | Installer and updater share candidate startup checks, private update lock, durable recovery, previous-binary backup and post-activation rollback. | Bad candidate, bad checksum, successful activation, post-activation failure, failed restore, tampered backup, interrupted activation; actual compiled installer smoke |
 | F09 Manifest precedence | Prefer `.antigravity-plugin/plugin.json` over root metadata. | Multi-provider package fixture |
 | F10 Restored block ownership | A block recreated by AgentEnv is owned, while unrelated text remains untouched. | Observed/deleted/restored/removed cycle |
 | Gortex setup | Every mutating CLI command uses the same apply-and-setup path. | Profile setup and ordinary apply call the same hook |
+
+These cases live in `tests/plugin_safety.rs`, `tests/reconciliation_safety.rs` and `tests/engine_hardening.rs`, except the installer smoke check (`scripts/installer-smoke.ts`).
 
 ## Existing installations
 

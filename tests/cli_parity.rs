@@ -7,7 +7,10 @@ use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::TempDir;
 
+mod support;
+
 fn init_git_repo(dir: &Path) {
+    support::clear_git_env();
     for args in [
         &["init", "-q"][..],
         &["config", "user.name", "CLI Test"][..],

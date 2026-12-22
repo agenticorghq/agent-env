@@ -182,11 +182,11 @@ fn format_exit_error(args: &[&str], status: std::process::ExitStatus, stderr: &[
         String::new()
     };
     let err_str = String::from_utf8_lossy(stderr);
-    let tail = if err_str.len() > 1500 {
-        &err_str[err_str.len() - 1500..]
-    } else {
-        &err_str
-    };
+    let mut start = err_str.len().saturating_sub(1500);
+    while !err_str.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &err_str[start..];
     let suffix = if tail.trim().is_empty() {
         String::new()
     } else {
