@@ -318,6 +318,7 @@ There is a native x64 build. It needs [Git for Windows](https://git-scm.com/down
 - `machine apply` skips machine tools and the Cargo config, as with `--no-tools`, because the tools come from Homebrew.
 - Files that Git checked out with CRLF line endings count as unchanged. AgentEnv writes LF.
 - Windows has no executable bit, so AgentEnv cannot notice when only that changed. If you add a skill that contains executable scripts from Windows, run `git update-index --chmod=+x <file>` on each script before you commit. Otherwise macOS, Linux and the CI check report those files as modified. Adding such skills from macOS or Linux avoids this.
+- If a skill's own source files use CRLF line endings, add it from macOS or Linux, or commit its files with `git -c core.autocrlf=false add <files>`. Otherwise Git for Windows stores them with LF, and macOS, Linux and the CI check report them as modified.
 - Personal files are not made private with permissions; they rely on your user profile's own access rules.
 - Shell completion is not available for PowerShell.
 - The binary is not signed, so SmartScreen may warn if you download it with a browser.

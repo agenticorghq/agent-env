@@ -27,7 +27,7 @@ use crate::engine::shared_catalog::{
     SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
 };
 use crate::engine::sources::{Sources, head, repo_git};
-use crate::shell::platform::canonicalize;
+use crate::shell::platform::{EXACT_CHECKOUT, canonicalize, to_lf};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::paths::home_dir;
@@ -916,7 +916,14 @@ fn installed_skill_files(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
                 && entry.file_type()?.is_file()
             {
                 let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-                out.insert(rel, fs::read(&path)?);
+                let bytes = fs::read(&path)?;
+                // A Windows checkout may differ from the personal copy only in line endings.
+                let bytes = if EXACT_CHECKOUT {
+                    bytes
+                } else {
+                    to_lf(&bytes).into_owned()
+                };
+                out.insert(rel, bytes);
             }
         }
         Ok(())
