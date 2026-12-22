@@ -16,7 +16,8 @@ For browser code use `web-engineering` or the framework skill.
 Checked December 2026: Node 26 is the active LTS: use it for new services. 24 is in maintenance
 until April 2028; plan moves off 22. TypeScript is at 7.x. It no longer accepts `baseUrl`,
 `moduleResolution: node` or `target: es5`, and `types` defaults to `[]`, so list `"node"`.
-typescript-eslint does not support 7 yet, so stay on 6.0 where its typed rules matter. Install with
+typescript-eslint does not run with `typescript` 7 yet, not even its untyped rules: keep 6.0 in
+projects that lint with it, and do not force the install with `--legacy-peer-deps`. Install with
 `npm install <name>` so the registry supplies the version.
 
 ## TypeScript
@@ -51,10 +52,12 @@ typescript-eslint does not support 7 yet, so stay on 6.0 where its typed rules m
 
 ## Streams
 
-Use `pipeline` from `node:stream/promises`, so errors propagate and backpressure holds. On failure
-it destroys every stream. When the source is a request that still needs an error response, use
-`.pipe()` with `finished` on each stream instead, and test that the client receives the error. Count
-bytes yourself when the body is not buffered: framework body limits may not apply.
+Use `pipeline` from `node:stream/promises`, so errors propagate and backpressure holds. It destroys
+every stream on failure; `.pipe()` does not, and leaks file descriptors. An incoming request can be
+the source: you can still send an error on `res` afterwards, as long as `res` is not in the
+pipeline. Set `Connection: close` on that response, because the unread body blocks the connection
+for the next request. Count bytes yourself when the body is not buffered: framework body limits may
+not apply.
 
 ## node-postgres
 

@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::json;
 use tempfile::TempDir;
 
-use agent_env::engine::catalog::{load_catalog, upsert_profile, upsert_specialist};
+use agent_env::engine::catalog::{load_catalog, read_catalog_overlay, upsert_profile, upsert_specialist};
 use agent_env::engine::model::{
     Manifest, built_in_catalog, build_recipe, parse_frontmatter, validate_recipe_value,
 };
@@ -137,6 +137,16 @@ fn persona_settings_reach_native_files_and_leave_other_personas_unchanged() {
         &json!({"disallowedTools": {"claude": null}}),
     )
     .unwrap();
+
+    // Clearing a value that no built-in sets leaves no trace: older versions reject these fields.
+    for name in ["my-auditor", "python-developer"] {
+        let set = json!({"description": "d", "skills": ["api-security"], "model": {"claude": "sonnet"}});
+        upsert_specialist(&home, &base, name, &set).unwrap();
+        upsert_specialist(&home, &base, name, &json!({"model": {"claude": null}})).unwrap();
+        let saved = read_catalog_overlay(&home).unwrap().unwrap();
+        assert!(saved["specialists"][name].get("model").is_none(), "{saved}");
+    }
+    upsert_specialist(&home, &base, "node-developer", &json!({"model": {"claude": null}})).unwrap();
 
     let catalog = load_catalog(&home, &base).unwrap();
     let recipe = build_recipe(&catalog, &manifest("go"), false).unwrap();

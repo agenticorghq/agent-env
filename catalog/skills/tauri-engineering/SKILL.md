@@ -83,8 +83,9 @@ npm run tauri build -- --debug
 - Put logic in plain functions that take paths and callbacks, and unit test them with a temporary
   directory. Commands stay thin.
 - Run the built app, not only `tauri dev`: CSP, asset paths and permissions differ. WebdriverIO with
-  `@wdio/tauri-service` tests all three systems; on macOS it needs `tauri-plugin-wdio-webdriver`.
-  Plain `tauri-driver` covers only Windows and Linux.
+  `@wdio/tauri-service` tests all three systems. Its default provider needs
+  `tauri-plugin-wdio-webdriver`, registered in debug builds only, so check the release build
+  separately. Plain `tauri-driver` covers only Windows and Linux.
 - Confirm that a command a window should not have is refused.
 
 Report which operating systems were built and run, and which were not.

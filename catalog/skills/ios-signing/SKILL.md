@@ -51,8 +51,8 @@ Apps already on the App Store keep working.
 
 - Requirements change yearly: check developer.apple.com/news/upcoming-requirements. In December
   2026, uploads need the iOS 26 SDK (Xcode 26) or later and a minimum target of iOS 13 or later.
-  Apple has announced that the iOS 27 SDK will be required from April 2027, with a minimum target of
-  iOS 15.
+  Apple has announced that the iOS 27 SDK will be required from April 2027. Check there whether the
+  minimum target rises too.
 - The build number is higher than the last upload for this version.
 - Privacy manifest, required-reason APIs, usage strings and export compliance
   (`ITSAppUsesNonExemptEncryption`) are correct.

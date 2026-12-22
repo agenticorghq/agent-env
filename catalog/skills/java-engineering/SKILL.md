@@ -100,6 +100,9 @@ alternatives. `Optional` as a return type only. `BigDecimal` from strings, compa
 - Test repositories against the real engine with Testcontainers and `@ServiceConnection`, or a local
   instance where Docker is not available. H2 accepts SQL that PostgreSQL rejects and the reverse.
 - Prefer narrow slices (`@WebMvcTest`, `@DataJpaTest`) plus one `@SpringBootTest` per main flow.
+  `@DataJpaTest` keeps a `@ServiceConnection` container but replaces a database set by
+  `spring.datasource.url` with an embedded one: for a local instance add
+  `@AutoConfigureTestDatabase(replace = Replace.NONE)`.
 - Start the application once: wiring and property errors appear only there.
 
 Report which tests ran on a real database, and the Boot and Java versions used.

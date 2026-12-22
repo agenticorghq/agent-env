@@ -76,7 +76,7 @@ jarsigner -verify app-release.aab                    # must print "jar verified.
 keytool -printcert -jarfile app-release.aab          # compare SHA-256 with the upload certificate in Play Console
 bundletool build-apks --bundle=app-release.aab --output=app.apks --mode=universal
 bundletool dump manifest --bundle=app-release.aab | grep -E "package=|versionCode|targetSdkVersion|debuggable"
-apksigner verify --print-certs app-release.apk       # for APKs
+apksigner verify --print-certs ../../apk/release/app-release.apk    # for APKs, after assembleRelease
 ```
 
 The certificate must not be `CN=Android Debug`. Install from the bundle and test the release build.

@@ -9,7 +9,7 @@ use crate::engine::model::{
     assert_single_line_safe, expand, is_all_harnesses, is_valid_formula, normalize_harnesses,
     validate_id, validate_plugin, validate_skill,
 };
-use crate::engine::persona::merge_setting_fields;
+use crate::engine::persona::{PersonaSettings, merge_setting_fields};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{private_json, read_json_or, replace, with_lock};
 
@@ -776,6 +776,7 @@ fn merge_profile_record(
 
 fn merge_specialist_record(
     name: &str,
+    built_in: Option<&PersonaSettings>,
     prev: &Map<String, Value>,
     patch: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ShellError> {
@@ -826,7 +827,12 @@ fn merge_specialist_record(
         next.insert("body".to_string(), b.clone());
     }
 
-    next.extend(merge_setting_fields(prev, patch, &format!("Specialist {name}"))?);
+    next.extend(merge_setting_fields(
+        prev,
+        patch,
+        built_in,
+        &format!("Specialist {name}"),
+    )?);
 
     let mut next_replace_fields = existing_replaced;
     let is_replacing = incoming_replaced.contains("skills");
@@ -1010,7 +1016,8 @@ pub fn upsert_specialist(
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            let merged = merge_specialist_record(&name, &prev, patch_obj)?;
+            let built_in = base.specialists.get(&name).map(|s| &s.settings);
+            let merged = merge_specialist_record(&name, built_in, &prev, patch_obj)?;
             specs.insert(name.clone(), Value::Object(merged));
             Ok(())
         },
@@ -1131,7 +1138,8 @@ pub fn apply_catalog_patch(
                         .and_then(|v| v.as_object())
                         .cloned()
                         .unwrap_or_default();
-                    let merged = merge_specialist_record(name, &prev, raw_obj)?;
+                    let built_in = base.specialists.get(name).map(|s| &s.settings);
+                    let merged = merge_specialist_record(name, built_in, &prev, raw_obj)?;
                     bucket.insert(name.clone(), Value::Object(merged));
                 }
             }

@@ -23,7 +23,8 @@ Use the stack skill (`tauri-engineering`, `swiftui-engineering`) for framework d
 ## Data and files
 
 - Use the OS locations for config, data, cache and logs. Never write next to the executable.
-- Write to a temporary file in the same directory, flush, then rename.
+- Write to a temporary file in the same directory, sync it to disk (`fsync` or the platform's
+  equivalent), then rename.
 - Version the on-disk format. Migrate forward with a backup. An older app opening newer data must
   refuse rather than overwrite.
 - Files change underneath the app. Detect external edits before saving, and watch with a debounce.

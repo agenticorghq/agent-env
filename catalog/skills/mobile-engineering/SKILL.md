@@ -52,6 +52,7 @@ early.
 
 Tokens go in Keychain or Keystore-backed storage, never in plain preferences or AsyncStorage.
 Anything shipped in the app, including keys in JavaScript, is public. Clear user data on sign-out.
+If queued writes are unsent, send them first or warn the user.
 
 ## Hand over
 

@@ -80,6 +80,14 @@ impl PersonaSettings {
         Ok(self)
     }
 
+    fn has(&self, field: &str, agent: &str) -> bool {
+        match field {
+            "model" => self.model.contains_key(agent),
+            "tools" => self.tools.contains_key(agent),
+            _ => self.disallowed_tools.contains_key(agent),
+        }
+    }
+
     pub fn validate(&self, label: &str) -> Result<(), ShellError> {
         for (agent, model) in &self.model {
             validate_agent(agent, label)?;
@@ -103,10 +111,8 @@ impl PersonaSettings {
         }
         for (agent, allowed) in &self.tools {
             let denied = self.disallowed_tools.get(agent);
-            // `Bash(git log *)` is removed when the bare `Bash` tool is disallowed.
             let is_denied = |name: &String| {
-                let bare = name.split('(').next().unwrap_or(name);
-                denied.is_some_and(|d| d.iter().any(|n| n == bare))
+                denied.is_some_and(|d| d.iter().any(|rule| withholds(rule, name)))
             };
             if allowed.iter().all(is_denied) {
                 return Err(ShellError::runtime(format!(
@@ -168,16 +174,21 @@ impl PersonaSettings {
 }
 
 /// Merges setting fields of a stored overlay record with a patch, agent by agent.
-/// `null` is kept in the record so that it can also clear a built-in value.
+/// `null` is kept only where it clears a built-in value. Older versions reject records that have
+/// these fields, so a cleared field must not linger.
 pub fn merge_setting_fields(
     prev: &Map<String, Value>,
     patch: &Map<String, Value>,
+    built_in: Option<&PersonaSettings>,
     label: &str,
 ) -> Result<Map<String, Value>, ShellError> {
     let mut out = Map::new();
     for field in PERSONA_SETTING_FIELDS {
         let mut merged = agent_entries(prev, field, label)?;
         merged.extend(agent_entries(patch, field, label)?);
+        merged.retain(|agent, value| {
+            !value.is_null() || built_in.is_some_and(|b| b.has(field, agent))
+        });
         if !merged.is_empty() {
             out.insert(field.to_string(), Value::Object(merged.into_iter().collect()));
         }
@@ -210,6 +221,24 @@ fn agent_entries(
         }
     }
     Ok(out)
+}
+
+/// Whether a Claude `disallowedTools` entry removes a `tools` entry. A bare tool name also covers
+/// `Tool(...)`, and an MCP server name covers all of its tools.
+fn withholds(rule: &str, allowed: &str) -> bool {
+    let bare = allowed.split('(').next().unwrap_or(allowed);
+    if rule == bare {
+        return true;
+    }
+    if !rule.starts_with("mcp__") {
+        return false;
+    }
+    match rule.strip_suffix('*') {
+        Some(prefix) => {
+            bare.starts_with(prefix) || prefix.strip_suffix("__").is_some_and(|server| server == bare)
+        }
+        None => bare.strip_prefix(rule).is_some_and(|rest| rest.starts_with("__")),
+    }
 }
 
 fn validate_agent(agent: &str, label: &str) -> Result<(), ShellError> {
@@ -325,6 +354,22 @@ mod tests {
     }
 
     #[test]
+    fn partly_disallowed_tools_are_accepted() {
+        for (allowed, denied) in [
+            ("mcp__github__*", "mcp__git"),
+            ("mcp__github__*", "mcp__github__delete_repo"),
+            ("Read", "Re"),
+            ("Read", "mcp__*"),
+        ] {
+            overlay(
+                PersonaSettings::default(),
+                json!({"tools": {"claude": [allowed]}, "disallowedTools": {"claude": [denied]}}),
+            )
+            .unwrap_or_else(|e| panic!("{denied} must not cover {allowed}: {e}"));
+        }
+    }
+
+    #[test]
     fn rejects_settings_an_agent_would_ignore_or_choke_on() {
         for (raw, expected) in [
             (json!({"model": "sonnet"}), "must be an object keyed by agent"),
@@ -344,6 +389,13 @@ mod tests {
                 json!({
                     "tools": {"claude": ["Read", "Bash(git log *)"]},
                     "disallowedTools": {"claude": ["Bash", "Read"]}
+                }),
+                "disallows every tool",
+            ),
+            (
+                json!({
+                    "tools": {"claude": ["mcp__github__*", "mcp__jira__search", "mcp__wiki"]},
+                    "disallowedTools": {"claude": ["mcp__github", "mcp__jira__*", "mcp__wiki__*"]}
                 }),
                 "disallows every tool",
             ),

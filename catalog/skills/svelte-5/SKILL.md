@@ -20,7 +20,7 @@ Checked December 2026: SvelteKit 3 is current. Use the names of the installed ma
 | SvelteKit 2 | SvelteKit 3 |
 |---|---|
 | `svelte.config.js` | options of `sveltekit()` in `vite.config.*` |
-| `$env/static/private`, `$env/dynamic/private` | `$app/env/private` |
+| `$env/static/private`, `$env/dynamic/private` (still work, deprecated) | `$app/env/private`, with each variable declared in `src/env.ts` through `defineEnvVars` |
 | `$app/environment` | `$app/env` |
 | `$app/stores` (deprecated) | removed; use `$app/state` |
 | `$lib` | `#lib`, declared under `imports` in `package.json` |
