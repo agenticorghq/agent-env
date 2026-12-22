@@ -104,7 +104,11 @@ fn read_project_with(
         if is_shared && has_conflict_markers(&text) {
             return Err(ShellError::runtime_with_help(
                 format!("Unresolved merge conflict in {p}"),
-                "Run `agent-env apply --rebuild-lock` to combine both branches and rebuild the lock from Git",
+                if p == SHARED_PATH {
+                    "Run `agent-env apply --rebuild-lock` to combine both branches. If the conflict markers are already committed, resolve them in this file by hand first"
+                } else {
+                    "Run `agent-env apply --rebuild-lock` to combine both branches and rebuild the lock from Git"
+                },
             ));
         }
         let label = safe_path(root, p)?.to_string_lossy().into_owned();

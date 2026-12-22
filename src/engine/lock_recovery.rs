@@ -948,6 +948,9 @@ fn merged_files(
                     path,
                     "This file may have your own changes in it. Resolve its conflict markers, or add `--overwrite` with this path to take AgentEnv's version",
                 ));
+            } else if rebuilt.is_some_and(|a| !a.lock.files.contains_key(path)) {
+                // The earlier rebuild left this file to the user.
+                continue;
             }
         }
         let mut receipt = chosen.unwrap_or(records[0]).clone();
@@ -973,8 +976,12 @@ fn merged_files(
         for (id, members) in bundles {
             let mut intact = true;
             for (path, r) in &members {
-                let free = files[*path].bundle.as_deref().is_none_or(|other| other == id);
-                let as_recorded = files[*path].is_kept() || unchanged(root, path, r)? == Some(true);
+                let Some(merged) = files.get(*path) else {
+                    intact = false;
+                    break;
+                };
+                let free = merged.bundle.as_deref().is_none_or(|other| other == id);
+                let as_recorded = merged.is_kept() || unchanged(root, path, r)? == Some(true);
                 intact &= free && as_recorded;
             }
             if intact {

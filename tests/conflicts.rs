@@ -1801,6 +1801,43 @@ fn rebuild_lock_never_accepts_markers_in_a_file_that_was_kept() {
 }
 
 #[test]
+fn rebuild_lock_can_run_twice_around_a_kept_file_that_is_no_longer_needed() {
+    for kept_before in [true, false] {
+        let cat = offline_catalog();
+        let rust = ".agents/skills/rust-engineering/SKILL.md";
+        let tmp = repo();
+        let root = tmp.path();
+        install(root, &cat, "rust-backend");
+        edit(root, rust);
+        if kept_before {
+            apply_with(root, &cat, Some(&[]), None).unwrap();
+        }
+        commit(root, "base");
+        git(root, &["checkout", "-q", "-b", "other"]);
+        let keep = flags(root, Some(&[]), None);
+        install_project_profile(root, &cat, "supabase", ".", keep, None, &mut Sources::default()).unwrap();
+        commit(root, "supabase");
+        git(root, &["checkout", "-q", "main"]);
+        let keep = flags(root, Some(&[]), None);
+        remove_project_profile(root, &cat, "rust-backend", ".", keep, &mut Sources::default()).unwrap();
+        install_at(root, &cat, "react", "apps/web");
+        commit(root, "react");
+        assert!(!try_git(root, &["merge", "other"]).0);
+        let options = || ApplyProjectOptions {
+            rebuild_lock: true,
+            resolution: flags(root, Some(&[]), None).resolution,
+            ..Default::default()
+        };
+        apply_project(root, &cat, options(), &mut Sources::default()).unwrap();
+        assert_clean(root, &cat);
+        let lock = read(root, SHARED_LOCK);
+        rebuild(root, &cat, &mut Sources::default()).unwrap();
+        assert_eq!(read(root, SHARED_LOCK), lock);
+        assert!(read(root, rust).contains("My own line."));
+    }
+}
+
+#[test]
 fn rebuild_lock_owns_a_file_that_replaced_a_folder_on_one_branch() {
     let (one, two) = (with_files(&["refs/a.md"]), with_files(&["refs"]));
     let refs = ".agents/skills/architecture-rules/refs";

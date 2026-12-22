@@ -251,7 +251,7 @@ agent-env apply --rebuild-lock
 git add -A && git commit
 ```
 
-This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way. Once a squash merge is committed, Git no longer knows the other side, so the command lists the files whose record is lost.
+This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way. If you committed `env.json` with conflict markers in it, resolve those by hand first. Once a squash merge is committed, Git no longer knows the other side, so the command lists the files whose record is lost.
 
 - It stops when both branches changed the same declared skill or plugin, when the conflict is in your own text or in a file you edited, or when the other branch's lock is damaged. The message says what to do.
 - MCP servers from both branches are combined as well, also in the agents' config files. Your own settings in those files are never dropped: if they conflict, resolve that conflict first.
