@@ -226,7 +226,7 @@ The file has the same format as `~/.agent-env/catalog.json`, with one addition: 
 - **What changes when.** `agent-env update` keeps the pin. `catalog use` and `catalog update` also refresh every installed profile, and stop without changing anything if the new version lacks one of them.
 - **Your personal catalog** is not used for shared declarations in such a repository, so nobody can commit something that teammates cannot reproduce. It still works for `--local` skills, which `skill list` marks as `personal (--local)`.
 - **Machine setup is out of reach.** A `global` section in a shared catalog is ignored.
-- **Do not edit `.agents/catalog.json`.** An edited copy is never used. Change the source, then run `catalog update`.
+- **Do not edit `.agents/catalog.json`.** An edited copy is never used, and commands stop rather than overwrite it. To recover, delete it and run `agent-env apply`. To change the catalog, change its source, then run `catalog update`.
 - **Dropping it.** `catalog unuse` keeps installed profiles as they are locked, but they can no longer be updated.
 
 ### Monorepos

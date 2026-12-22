@@ -62,7 +62,7 @@ fn pinned_catalog() -> Result<Option<Catalog>, ShellError> {
         .ok_or_else(|| {
             ShellError::runtime_with_help(
                 format!("The shared catalog is missing or was changed: {SHARED_CATALOG_PATH}"),
-                "Run `agent-env apply` to restore it",
+                "Run `agent-env apply` to restore it. If the file was edited, delete it first",
             )
         })
 }

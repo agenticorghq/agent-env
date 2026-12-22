@@ -217,6 +217,8 @@ fn personal_skills_still_come_from_the_personal_catalog() {
     fs::write(w.path("home-a/.agent-env/catalog.json"), overlay.to_string()).unwrap();
     w.ok("home-a", &["skill", "install", "my-notes", "--local", "--no-hooks"]);
     w.ok("home-a", &["skill", "install", "billing-rules", "--local", "--no-hooks"]);
+    fs::create_dir_all(w.path("repo/apps/api")).unwrap();
+    w.ok("home-a", &["skill", "install", "my-notes", "--local", "--path", "apps/api", "--no-hooks"]);
     w.ok("home-a", &["update", "--no-hooks"]);
     let err = w.fails("home-a", &["skill", "install", "my-notes", "--no-hooks"]);
     assert!(err.contains("--local"), "{err}");
@@ -228,7 +230,10 @@ fn personal_skills_still_come_from_the_personal_catalog() {
     fs::remove_file(w.path("home-a/.agent-env/catalog.json")).unwrap();
     let err = w.fails("home-a", &["update", "--no-hooks"]);
     assert!(err.contains("Unknown skill: my-notes") && err.contains("skill remove"), "{err}");
-    assert!(!err.contains("catalog update"), "{err}");
+    assert!(!err.contains("catalog update") && err.contains("--path"), "{err}");
+    w.ok("home-a", &["skill", "remove", "my-notes", "--local", "--no-hooks"]);
+    w.ok("home-a", &["skill", "remove", "my-notes", "--local", "--path", "apps/api", "--no-hooks"]);
+    w.ok("home-a", &["update", "--no-hooks"]);
 }
 
 #[test]
@@ -305,7 +310,7 @@ fn an_edited_copy_is_never_used_and_a_missing_one_is_restored() {
     let original = fs::read_to_string(&file).unwrap();
     fs::write(&file, original.replace("Acme stack", "Tampered")).unwrap();
     assert!(w.fails("home-b", &["apply", "--check"]).contains("catalog.json"));
-    assert!(w.fails("home-b", &["profile", "list"]).contains("agent-env apply"));
+    assert!(w.fails("home-b", &["profile", "list"]).contains("delete it first"));
     let err = w.fails("home-b", &["profile", "install", "acme", "--no-hooks"]);
     assert!(err.contains("modified outside AgentEnv"), "{err}");
 

@@ -12,8 +12,8 @@ use agent_env::engine::model::{
     Catalog, GitSource, Recipe, RecipeScope, Skill, SkillLayout, built_in_catalog, stable_key,
 };
 use agent_env::engine::project::{
-    ApplyProjectOptions, SHARED_LOCK, apply_project, check_project, install_project_profile,
-    read_project, remove_project_profile,
+    ApplyProjectOptions, SHARED_LOCK, ShadowedSkill, apply_project, check_project, install_project_profile,
+    read_project, remove_project_profile, shadow_warning,
 };
 use agent_env::engine::render::{compile_repo, seal_lock};
 use agent_env::engine::sources::Sources;
@@ -247,4 +247,15 @@ fn switching_harnesses_keeps_an_older_layout() {
     update(root, &cat, false);
     assert!(root.join("apps/web/.agents/skills/svelte-5/SKILL.md").is_file());
     assert!(!holds_files(&root.join(".agents/skills")));
+}
+
+#[test]
+fn a_personal_copy_is_named_once_for_several_components() {
+    let shadowed = |path: &str| ShadowedSkill {
+        name: "br".to_string(),
+        path: format!("{path}/.agents/skills/br"),
+        personal_path: "/home/me/.claude/skills/br".to_string(),
+    };
+    let text = shadow_warning(&[shadowed("web"), shadowed("admin")]).unwrap();
+    assert_eq!(text.matches("skills/br)").count(), 1, "{text}");
 }

@@ -324,7 +324,7 @@ pub fn explain_missing(catalog: &Catalog, err: ShellError) -> ShellError {
 pub fn explain_missing_local(err: ShellError) -> ShellError {
     with_help(err, |message| {
         message.starts_with("Unknown skill: ").then(|| {
-            "This is a personal declaration in .agents/env.local.json. Put the skill back in ~/.agent-env/catalog.json, or remove the declaration with `agent-env skill remove <name> --local`".to_string()
+            "This is a personal declaration in .agents/env.local.json. Put the skill back in ~/.agent-env/catalog.json, or remove the declaration with `agent-env skill remove <name> --local` (add `--path <component>` if it was installed for one)".to_string()
         })
     })
 }

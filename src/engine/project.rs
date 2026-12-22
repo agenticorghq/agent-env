@@ -935,13 +935,14 @@ pub fn shadow_warning(shadowed: &[ShadowedSkill]) -> Option<String> {
     if shadowed.is_empty() {
         return None;
     }
-    let list: Vec<String> = shadowed
+    // Components with different versions of a skill share one personal copy.
+    let list: BTreeSet<String> = shadowed
         .iter()
         .map(|s| format!("{} ({})", s.name, s.personal_path))
         .collect();
     Some(format!(
         "WARNING: Claude Code will run your personal copy instead of this repository's version of: {}. Remove or rename the personal copy, or bring both to the same version (`agent-env machine apply`, `agent-env update`, `agent-env skill update`).",
-        list.join(", ")
+        list.into_iter().collect::<Vec<_>>().join(", ")
     ))
 }
 
