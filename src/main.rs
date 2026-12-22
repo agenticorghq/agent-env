@@ -78,6 +78,7 @@ fn main() -> ExitCode {
         Command::Specialist(args) => features::persona::run(&mut ctx, &args),
         Command::Skill(args) => features::skill::run(&mut ctx, &args),
         Command::Plugin(args) => features::plugin::run(&mut ctx, &args),
+        Command::Mcp(args) => features::mcp::run(&mut ctx, &args),
         Command::Catalog(args) => features::catalog::run(&mut ctx, &args),
         Command::Machine(args) => features::machine::run(&mut ctx, &args),
     };

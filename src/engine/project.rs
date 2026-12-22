@@ -11,9 +11,10 @@ use crate::engine::conflicts::{
 };
 use crate::engine::git_exclude::ensure_ignored;
 use crate::engine::lock_recovery::{has_conflict_markers, recover_shared_lock};
+use crate::engine::mcp::{MCP_RECEIPT_KIND, McpServer, reconcile_mcp};
 use crate::engine::model::{
-    ALL_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
-    active_harness_set, build_recipe, expand, is_all_harnesses, normalize_harnesses, stable_key,
+    DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope,
+    active_harness_set, build_recipe, expand, is_default_harnesses, normalize_harnesses, stable_key,
     validate_component, validate_id, validate_manifest, validate_manifest_value, validate_revision,
     validate_source,
 };
@@ -342,7 +343,7 @@ pub fn resolve_recipe(
                     add_plugin(p, "Manifest")?;
                 }
 
-                let harnesses = if local || is_all_harnesses(m.harnesses.as_deref()) {
+                let harnesses = if local || is_default_harnesses(m.harnesses.as_deref()) {
                     None
                 } else {
                     Some(normalize_harnesses(m.harnesses.as_deref().unwrap())?)
@@ -527,7 +528,8 @@ impl From<bool> for ApplyFlags {
 fn undecided_edits(root: &Path, locks: [&Lock; 2]) -> Result<Vec<Conflict>, ShellError> {
     let mut found = Vec::new();
     for (path, receipt) in locks.iter().flat_map(|l| &l.files) {
-        if !receipt.is_kept() && unchanged(root, path, receipt)? == Some(false) {
+        let is_mcp = receipt.kind == MCP_RECEIPT_KIND;
+        if !is_mcp && !receipt.is_kept() && unchanged(root, path, receipt)? == Some(false) {
             found.push(Conflict {
                 path: path.clone(),
                 kind: ConflictKind::Edited,
@@ -685,6 +687,13 @@ pub fn apply_project(
 
     let sp = reconcile_with(root, &sw, &shared_prior, false, &resolution)?;
     let lp = reconcile_with(root, &lw, &local_prior, false, &resolution)?;
+    let mp = reconcile_mcp(
+        root,
+        &shared.mcp,
+        shared.harnesses.as_deref(),
+        &current.shared_lock,
+        &resolution,
+    )?;
     if let (true, Some(summary)) = (one_sided, &mut recovery_summary) {
         let unrecorded: Vec<&str> = sp
             .records
@@ -703,7 +712,7 @@ pub fn apply_project(
     }
     let conflicts: Vec<Conflict> = sp.conflicts.into_iter().chain(lp.conflicts).collect();
     let kept: Vec<String> = sp.kept.into_iter().chain(lp.kept).collect();
-    let replaced: Vec<String> = sp.replaced.into_iter().chain(lp.replaced).collect();
+    let replaced: Vec<String> = sp.replaced.into_iter().chain(lp.replaced).chain(mp.replaced).collect();
     let moved: BTreeSet<String> =
         sp.moved_directories.into_iter().chain(lp.moved_directories).collect();
     candidates.extend(conflicts.iter().map(|c| c.path.clone()));
@@ -731,11 +740,14 @@ pub fn apply_project(
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(sp.operations);
     ops.extend(lp.operations);
+    ops.extend(mp.operations);
+    let mut shared_records = sp.records;
+    shared_records.extend(mp.records);
 
     let shared_lock_obj = seal_lock(
         stable_key(&shared)?,
         Some(serde_json::to_value(&sr).map_err(|e| ShellError::runtime(e.to_string()))?),
-        sp.records,
+        shared_records,
     )?;
     let local_lock_obj = seal_lock(
         stable_key(&local)?,
@@ -813,6 +825,7 @@ pub fn apply_project(
     let mut observations = BTreeMap::new();
     observations.extend(sp.observations);
     observations.extend(lp.observations);
+    observations.extend(mp.observations);
     observations.extend(current.inputs);
     if let Some(exp) = options.expected_inputs {
         observations.extend(exp);
@@ -978,7 +991,7 @@ pub fn install_project_profile(
     }
     if let Some(h) = harnesses {
         let normalized = normalize_harnesses(h)?;
-        if is_all_harnesses(Some(&normalized)) {
+        if is_default_harnesses(Some(&normalized)) {
             manifest.harnesses = None;
         } else {
             manifest.harnesses = Some(normalized);
@@ -1016,7 +1029,7 @@ pub fn set_project_harnesses(
     }
     let mut manifest = cur.shared.clone();
     let normalized = normalize_harnesses(harnesses)?;
-    if is_all_harnesses(Some(&normalized)) {
+    if is_default_harnesses(Some(&normalized)) {
         manifest.harnesses = None;
     } else {
         manifest.harnesses = Some(normalized);
@@ -1292,6 +1305,74 @@ pub fn remove_project_plugin(
     apply_project_with_hooks(root, catalog, opts, sources)
 }
 
+/// Declares a project MCP server and writes it for every selected agent.
+pub fn add_mcp_server(
+    root: &Path,
+    catalog: &Catalog,
+    server: McpServer,
+    replace: bool,
+    flags: impl Into<ApplyFlags>,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    server.validate()?;
+    let ApplyFlags { no_hooks, resolution } = flags.into();
+    let cur = read_project(root)?;
+    let mut manifest = cur.shared.clone();
+    match manifest.mcp.iter_mut().find(|s| s.name == server.name) {
+        Some(_) if !replace => {
+            return Err(ShellError::runtime_with_help(
+                format!("MCP server already declared: {}", server.name),
+                "Add --replace to change it",
+            ));
+        }
+        Some(slot) => *slot = server,
+        None => manifest.mcp.push(server),
+    }
+    manifest.mcp.sort_by(|a, b| a.name.cmp(&b.name));
+    apply_project_with_hooks(
+        root,
+        catalog,
+        ApplyProjectOptions {
+            shared: Some(manifest),
+            expected_inputs: Some(cur.inputs),
+            no_hooks,
+            resolution,
+            ..Default::default()
+        },
+        sources,
+    )
+}
+
+pub fn remove_mcp_server(
+    root: &Path,
+    catalog: &Catalog,
+    name: &str,
+    flags: impl Into<ApplyFlags>,
+    sources: &mut Sources,
+) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
+    let cur = read_project(root)?;
+    let mut manifest = cur.shared.clone();
+    manifest.mcp.retain(|s| s.name != name);
+    if manifest.mcp.len() == cur.shared.mcp.len() {
+        return Err(ShellError::runtime(format!(
+            "MCP server not declared by AgentEnv: {name}"
+        )));
+    }
+    apply_project_with_hooks(
+        root,
+        catalog,
+        ApplyProjectOptions {
+            shared: Some(manifest),
+            expected_inputs: Some(cur.inputs),
+            no_hooks,
+            resolution,
+            ..Default::default()
+        },
+        sources,
+    )
+}
+
 // --- Inspection / Info ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1329,6 +1410,7 @@ pub struct ProjectInspection {
     pub profiles: Vec<ProfileScopeSummary>,
     pub local_skills: Vec<DeclaredSkill>,
     pub desired_plugins: Vec<ScopedPlugin>,
+    pub mcp_servers: Vec<McpServer>,
     pub workspace_validations: BTreeMap<String, ValidationEntry>,
     pub native_receipts: BTreeMap<String, NativePluginReceipt>,
     pub live_native: Option<Vec<LivePluginEntry>>,
@@ -1427,6 +1509,8 @@ pub fn inspect_project(
         ".claude/skills".to_string(),
         ".claude/agents".to_string(),
         ".codex/agents".to_string(),
+        ".cursor/agents".to_string(),
+        ".github/agents".to_string(),
     ];
     let mut seen_prefixes: BTreeSet<String> = prefixes.iter().cloned().collect();
     for scope in s.scopes.iter().chain(l.scopes.iter()) {
@@ -1480,7 +1564,7 @@ pub fn inspect_project(
     let harnesses = s
         .harnesses
         .clone()
-        .unwrap_or_else(|| ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect());
+        .unwrap_or_else(|| DEFAULT_HARNESSES.iter().map(|h| (*h).to_string()).collect());
 
     let profiles = s
         .scopes
@@ -1524,6 +1608,7 @@ pub fn inspect_project(
         profiles,
         local_skills: cur.local.skills,
         desired_plugins,
+        mcp_servers: cur.shared.mcp,
         workspace_validations,
         native_receipts: receipts,
         live_native,

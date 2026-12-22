@@ -45,7 +45,7 @@ pub enum ProfileCmd {
         #[arg(long, default_value = ".")]
         path: String,
 
-        /// Limit generated files to selected harnesses: claude, codex, antigravity, or all
+        /// Limit generated files to selected harnesses: claude, codex, antigravity, cursor, copilot, or all
         #[arg(long, value_name = "list")]
         harnesses: Option<String>,
 

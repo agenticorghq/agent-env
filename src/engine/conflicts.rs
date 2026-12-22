@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use serde::Serialize;
 
+use crate::engine::mcp::MCP_RECEIPT_KIND;
 use crate::engine::render::{Lock, Receipt, receipt_actual};
 use crate::shell::error::ShellError;
 use crate::shell::exec::resolve_executable;
@@ -224,6 +225,10 @@ pub fn mark_kept(
 ) -> Result<Lock, ShellError> {
     let mut lock = lock.clone();
     for (path, receipt) in &mut lock.files {
+        // MCP servers are settled one by one, by `reconcile_mcp`.
+        if receipt.kind == MCP_RECEIPT_KIND {
+            continue;
+        }
         if resolution.merged_text(path).is_some() {
             candidates.insert(path.clone());
             continue;

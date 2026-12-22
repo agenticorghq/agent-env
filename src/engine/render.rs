@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::engine::conflicts::{
     Conflict, ConflictKind, Decision, OnDisk, Resolution, conflict_error, on_disk, unchanged,
 };
+use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
     GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
@@ -47,6 +48,9 @@ pub struct Receipt {
     pub bundle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// Managed MCP servers in this file, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<BTreeMap<String, McpEntryReceipt>>,
     /// The user chose to keep their own version; `hash` is still AgentEnv's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept: Option<bool>,
@@ -194,7 +198,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         let r_obj = raw_r
             .as_object()
             .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?;
-        let allowed = ["hash", "owned", "kind", "bundle", "created", "kept"];
+        let allowed = ["hash", "owned", "kind", "bundle", "created", "entries", "kept"];
         if !r_obj.keys().all(|k| allowed.contains(&k.as_str())) {
             return Err(ShellError::runtime(format!("Invalid receipt: {p}")));
         }
@@ -210,7 +214,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         let kind = r_obj
             .get("kind")
             .and_then(|v| v.as_str())
-            .filter(|k| matches!(*k, "file" | "link" | "block"))
+            .filter(|k| matches!(*k, "file" | "link" | "block" | MCP_RECEIPT_KIND))
             .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?;
         let bundle = match r_obj.get("bundle") {
             None => None,
@@ -238,6 +242,19 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                     .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?,
             ),
         };
+        let entries: Option<BTreeMap<String, McpEntryReceipt>> = match r_obj.get("entries") {
+            None => None,
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                ShellError::runtime(format!("Invalid MCP server receipt: {p}"))
+            })?),
+        };
+        // Only named entries may be managed in a shared config file, never the file itself.
+        let is_mcp = kind == MCP_RECEIPT_KIND;
+        if (is_mcp && kept.is_some())
+            || is_mcp != is_mcp_path(p)
+            || is_mcp != entries.as_ref().is_some_and(|e| !e.is_empty()) {
+            return Err(ShellError::runtime(format!("Invalid MCP server receipt: {p}")));
+        }
         files.insert(
             p.clone(),
             Receipt {
@@ -247,6 +264,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 bundle,
                 created,
                 kept,
+                entries,
             },
         );
     }
@@ -349,7 +367,11 @@ pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, S
 }
 
 pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
-    receipt_hash(&snapshot(root, p)?, r).map_err(|e| in_file(e, &shown_path(root, p)))
+    let content = snapshot(root, p)?;
+    if r.kind == MCP_RECEIPT_KIND {
+        return mcp_receipt_actual(p, &content, r);
+    }
+    receipt_hash(&content, r).map_err(|e| in_file(e, &shown_path(root, p)))
 }
 
 fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -661,6 +683,17 @@ pub fn compile_global(
         emit_text(&mut wanted, ".gemini/GEMINI.md".to_string(), &instructions, true, true)?;
     }
 
+    if harnesses.contains("copilot") {
+        emit_text(
+            &mut wanted,
+            ".copilot/copilot-instructions.md".to_string(),
+            &instructions,
+            true,
+            true,
+        )?;
+    }
+
+    // Codex, Cursor and Copilot read ~/.agents/skills directly.
     let mut link_dirs = Vec::new();
     if harnesses.contains("claude") {
         link_dirs.push(".claude/skills");
@@ -712,7 +745,9 @@ pub fn compile_repo(
     let has_claude = harnesses.contains("claude");
     let has_codex = harnesses.contains("codex");
     let has_antigravity = harnesses.contains("antigravity");
-    let has_agents_doc = has_codex || has_antigravity;
+    let has_cursor = harnesses.contains("cursor");
+    let has_copilot = harnesses.contains("copilot");
+    let has_agents_doc = has_codex || has_antigravity || has_cursor || has_copilot;
     let root_doc_name = if has_agents_doc { "AGENTS.md" } else { "CLAUDE.md" };
 
     let mut route = Vec::new();
@@ -788,7 +823,7 @@ pub fn compile_repo(
             };
             let mut body_lines = vec![
                 format!(
-                    "You are the {} specialist. Own implementation and verification for {}.",
+                    "You are the {} specialist for {}. Own the work this role describes and verify it.",
                     agent.name,
                     if scope.path == "." {
                         "the whole repository"
@@ -823,7 +858,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".agents/agents/{n}/agent.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n{}---\n\n{body}\n", agent.settings.antigravity_frontmatter()),
                     false,
                     false,
                 )?;
@@ -832,7 +867,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".claude/agents/{n}.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.claude_frontmatter()),
                     false,
                     false,
                 )?;
@@ -841,7 +876,25 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".codex/agents/{n}.toml"),
-                    &format!("name = {n_json}\ndescription = {desc_json}\ndeveloper_instructions = {body_json}\n"),
+                    &format!("name = {n_json}\ndescription = {desc_json}\n{}developer_instructions = {body_json}\n", agent.settings.codex_toml()),
+                    false,
+                    false,
+                )?;
+            }
+            if has_cursor {
+                emit_text(
+                    &mut wanted,
+                    format!(".cursor/agents/{n}.md"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.cursor_frontmatter()),
+                    false,
+                    false,
+                )?;
+            }
+            if has_copilot {
+                emit_text(
+                    &mut wanted,
+                    format!(".github/agents/{n}.agent.md"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.copilot_frontmatter()),
                     false,
                     false,
                 )?;
@@ -975,7 +1028,7 @@ fn localize(
         }
     }
     let mut skill_link_dirs = Vec::new();
-    if harnesses.contains("codex") || harnesses.contains("antigravity") {
+    if ["codex", "antigravity", "cursor", "copilot"].iter().any(|h| harnesses.contains(*h)) {
         skill_link_dirs.push(".agents/skills");
     }
     if harnesses.contains("claude") {
@@ -1117,6 +1170,7 @@ fn kept_receipt(
             bundle: w.bundle.clone(),
             created: prev.and_then(|r| r.created),
             kept: None,
+            entries: None,
         },
         // No longer part of its bundle, which must not look cached because of this one file.
         (None, Some(prev)) => Receipt { bundle: None, ..prev.clone() },
@@ -1148,8 +1202,11 @@ pub fn reconcile_with(
     for k in desired.keys() {
         all_paths.insert(k.clone());
     }
-    for k in old.files.keys() {
-        all_paths.insert(k.clone());
+    for (k, receipt) in &old.files {
+        // `reconcile_mcp` handles files that AgentEnv manages by entry.
+        if receipt.kind != MCP_RECEIPT_KIND {
+            all_paths.insert(k.clone());
+        }
     }
 
     // Everything recorded inside a directory that the user keeps is kept with it.
@@ -1310,6 +1367,7 @@ pub fn reconcile_with(
                                 || replaces_link,
                         ),
                         kept: None,
+                        entries: None,
                     },
                 );
             } else if let Some(ref b) = existing_block {
@@ -1352,6 +1410,7 @@ pub fn reconcile_with(
                     bundle: w.bundle.clone(),
                     created: None,
                     kept: None,
+                    entries: None,
                 },
             );
             if !identical {
@@ -1425,6 +1484,7 @@ pub fn reconcile_with(
                             bundle: None,
                             created: None,
                             kept: Some(true),
+                            entries: None,
                         },
                     );
                 }

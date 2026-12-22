@@ -5,10 +5,16 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::mcp::{McpServer, validate_servers};
+use crate::engine::persona::PersonaSettings;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{sha256_hex, validate_relative};
 
-pub const ALL_HARNESSES: [&str; 3] = ["claude", "codex", "antigravity"];
+pub const ALL_HARNESSES: [&str; 5] = ["claude", "codex", "antigravity", "cursor", "copilot"];
+
+/// Agents configured when nothing is selected. This set is frozen: an absent `harnesses` field in
+/// committed manifests and locks means exactly these, so agents added later are opt-in.
+pub const DEFAULT_HARNESSES: [&str; 3] = ["claude", "codex", "antigravity"];
 
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_-]{0,95}$").unwrap());
 static COMP_SEG_RE: LazyLock<Regex> =
@@ -29,10 +35,10 @@ static FM_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?m)^name:\s*['"]?([a-z0-9_-]+)['"]?\s*$"#).unwrap());
 
 pub static MANAGED_REPO_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|AGENTS\.md|CLAUDE\.md)$").unwrap()
+    Regex::new(r"^(?:(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*)(?:\.agents/(?:skills|library|agents|plugins|\.local)/.+|\.claude/(?:skills|agents)/.+|\.codex/agents/.+|\.cursor/agents/.+|\.github/agents/.+\.agent\.md|AGENTS\.md|CLAUDE\.md)$|^(?:\.mcp\.json|\.cursor/mcp\.json|\.codex/config\.toml|\.agents/mcp_config\.json)$").unwrap()
 });
 pub static MANAGED_HOME_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\.agents/skills/.+|\.claude/(?:skills/.+|CLAUDE\.md)|\.codex/AGENTS\.md|\.gemini/(?:GEMINI\.md|config/skills/.+|config/plugins/.+|antigravity-cli/skills/.+)|\.agent-env/library/.+)$").unwrap()
+    Regex::new(r"^(?:\.agents/skills/.+|\.claude/(?:skills/.+|CLAUDE\.md)|\.codex/AGENTS\.md|\.copilot/copilot-instructions\.md|\.gemini/(?:GEMINI\.md|config/skills/.+|config/plugins/.+|antigravity-cli/skills/.+)|\.agent-env/library/.+)$").unwrap()
 });
 
 const FORBIDDEN_PROTO_KEYS: [&str; 9] = [
@@ -90,6 +96,8 @@ pub struct Manifest {
     pub components: BTreeMap<String, Vec<String>>,
     pub skills: Vec<DeclaredSkill>,
     pub plugins: Vec<NativePlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<McpServer>,
 }
 
 impl Manifest {
@@ -100,9 +108,11 @@ impl Manifest {
             components: BTreeMap::new(),
             skills: Vec::new(),
             plugins: Vec::new(),
+            mcp: Vec::new(),
         }
     }
 
+    /// Declares anything that needs project routing. MCP servers alone do not.
     pub fn is_nonempty(&self) -> bool {
         !self.components.is_empty() || !self.skills.is_empty() || !self.plugins.is_empty()
     }
@@ -113,6 +123,8 @@ pub struct SpecialistSpec {
     pub description: String,
     pub skills: Vec<String>,
     pub body: String,
+    #[serde(flatten)]
+    pub settings: PersonaSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +133,8 @@ pub struct Specialist {
     pub description: String,
     pub skills: Vec<String>,
     pub body: String,
+    #[serde(flatten)]
+    pub settings: PersonaSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,7 +343,7 @@ pub fn is_valid_formula(formula: &str) -> bool {
 pub fn normalize_harnesses(raw: &[String]) -> Result<Vec<String>, ShellError> {
     if raw.is_empty() {
         return Err(ShellError::runtime(
-            "Harnesses must be a non-empty array of: claude, codex, antigravity",
+            format!("Harnesses must be a non-empty array of: {}", ALL_HARNESSES.join(", ")),
         ));
     }
     let mut seen = BTreeSet::new();
@@ -341,7 +355,8 @@ pub fn normalize_harnesses(raw: &[String]) -> Result<Vec<String>, ShellError> {
         };
         if !ALL_HARNESSES.contains(&mapped) {
             return Err(ShellError::runtime(format!(
-                "Invalid harness '{item}'; expected one of: claude, codex, antigravity"
+                "Invalid harness '{item}'; expected one of: {}",
+                ALL_HARNESSES.join(", ")
             )));
         }
         seen.insert(mapped);
@@ -361,7 +376,7 @@ pub fn parse_harness_list(raw: &str) -> Result<Vec<String>, ShellError> {
         .collect();
     if parts.is_empty() {
         return Err(ShellError::runtime(
-            "Expected at least one harness: claude, codex, antigravity, or all",
+            format!("Expected at least one harness: {}, or all", ALL_HARNESSES.join(", ")),
         ));
     }
     if parts.iter().any(|p| p == "all") {
@@ -375,11 +390,12 @@ pub fn parse_harness_list(raw: &str) -> Result<Vec<String>, ShellError> {
     normalize_harnesses(&parts)
 }
 
-pub fn is_all_harnesses(harnesses: Option<&[String]>) -> bool {
+/// Whether the selection is the default one, which is stored as an absent field.
+pub fn is_default_harnesses(harnesses: Option<&[String]>) -> bool {
     match harnesses {
         None => true,
         Some(list) => normalize_harnesses(list)
-            .map(|n| n.len() == ALL_HARNESSES.len())
+            .map(|n| n == DEFAULT_HARNESSES)
             .unwrap_or(false),
     }
 }
@@ -387,7 +403,7 @@ pub fn is_all_harnesses(harnesses: Option<&[String]>) -> bool {
 pub fn active_harness_set(harnesses: Option<&[String]>) -> BTreeSet<String> {
     match harnesses {
         Some(list) if !list.is_empty() => list.iter().cloned().collect(),
-        _ => ALL_HARNESSES.iter().map(|h| (*h).to_string()).collect(),
+        _ => DEFAULT_HARNESSES.iter().map(|h| (*h).to_string()).collect(),
     }
 }
 
@@ -462,7 +478,7 @@ pub fn validate_manifest_value(raw: &Value, local: bool) -> Result<Manifest, She
     if obj.get("schema").and_then(|v| v.as_u64()) != Some(1) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
-    let allowed = ["schema", "harnesses", "components", "skills", "plugins"];
+    let allowed = ["schema", "harnesses", "components", "skills", "plugins", "mcp"];
     if !obj.keys().all(|k| allowed.contains(&k.as_str())) {
         return Err(ShellError::runtime("Invalid AgentEnv manifest"));
     }
@@ -497,6 +513,12 @@ pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
             "Local override supports external skills/plugins only",
         ));
     }
+    if local && !m.mcp.is_empty() {
+        return Err(ShellError::runtime(
+            "Agents have no ignored project file for MCP servers; declare them in shared .agents/env.json",
+        ));
+    }
+    validate_servers(&m.mcp)?;
     for (p, names) in &m.components {
         validate_component(p)?;
         let uniq: BTreeSet<&String> = names.iter().collect();
@@ -740,6 +762,7 @@ pub fn build_recipe(
                     description: spec.description.clone(),
                     skills: spec.skills.clone(),
                     body: spec.body.clone(),
+                    settings: spec.settings.clone(),
                 }
             })
             .collect();
@@ -791,7 +814,7 @@ pub fn build_recipe(
         }
     }
 
-    let harnesses = if local || is_all_harnesses(manifest.harnesses.as_deref()) {
+    let harnesses = if local || is_default_harnesses(manifest.harnesses.as_deref()) {
         None
     } else {
         Some(normalize_harnesses(
@@ -988,6 +1011,7 @@ pub fn validate_repo_recipe(r: &Recipe) -> Result<(), ShellError> {
             validate_id(&a.name)?;
             assert_single_line_safe(&a.description, "specialist description")?;
             assert_no_control_chars(&a.body, "specialist body")?;
+            a.settings.validate(&format!("specialist {}", a.name))?;
             for dep in &a.skills {
                 validate_id(dep)?;
                 if !scope.skills.iter().any(|s| s.name == *dep) {

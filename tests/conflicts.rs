@@ -11,11 +11,12 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use agent_env::engine::conflicts::{ConflictKind, Resolution, render_diff};
+use agent_env::engine::mcp::McpServer;
 use agent_env::engine::model::{Catalog, GitSource, built_in_catalog};
 use agent_env::engine::project::{
     ApplyFlags, ApplyOutput, ApplyProjectOptions, InstallExternalSkillArgs, SHARED_LOCK,
-    SHARED_PATH, apply_project, check_project, diff_project, install_external_skill,
-    install_project_profile, read_project, remove_project_profile,
+    SHARED_PATH, add_mcp_server, apply_project, check_project, diff_project, install_external_skill,
+    install_project_profile, read_project, remove_mcp_server, remove_project_profile,
 };
 use agent_env::engine::render::{BEGIN_MARKER, END_MARKER};
 use agent_env::engine::sources::Sources;
@@ -863,6 +864,83 @@ fn rebuild_lock_does_not_replace_a_skill_the_user_wrote() {
     assert_clean(root, &cat);
     remove_project_profile(root, &cat, "rust-backend", ".", true, &mut Sources::default()).unwrap();
     assert_eq!(read(root, RULES), "House style.\n");
+}
+
+#[test]
+fn rebuild_lock_combines_the_mcp_servers_of_both_branches() {
+    let cat = offline_catalog();
+    let add = |root: &Path, name: &str| {
+        let server = McpServer {
+            name: name.to_string(),
+            command: Some("npx".to_string()),
+            args: vec!["-y".to_string(), format!("@example/{name}")],
+            ..Default::default()
+        };
+        add_mcp_server(root, &cat, server, false, true, &mut Sources::default()).unwrap();
+    };
+    let merged = |settings: Option<&str>, conflict: bool| {
+        let tmp = repo();
+        let root = tmp.path().to_path_buf();
+        if let Some(text) = settings {
+            write(&root, ".codex/config.toml", text);
+            write(&root, ".mcp.json", "{\n  \"mine\": true\n}\n");
+        }
+        install(&root, &cat, "rust-backend");
+        commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "other"]);
+        add(&root, "beta");
+        if conflict {
+            write(&root, ".mcp.json", &read(&root, ".mcp.json").replace("true", "\"theirs\""));
+        }
+        commit(&root, "beta");
+        git(&root, &["checkout", "-q", "main"]);
+        add(&root, "alpha");
+        if conflict {
+            write(&root, ".mcp.json", &read(&root, ".mcp.json").replace("true", "\"ours\""));
+        }
+        commit(&root, "alpha");
+        assert!(!try_git(&root, &["merge", "other"]).0);
+        assert!(read(&root, ".mcp.json").contains("<<<<<<<"));
+        (tmp, root)
+    };
+
+    for settings in [None, Some("model = \"mine\"\n")] {
+        let (_tmp, root) = merged(settings, false);
+        rebuild(&root, &cat, &mut Sources::default()).unwrap();
+        for file in [".mcp.json", ".codex/config.toml", SHARED_PATH] {
+            let text = read(&root, file);
+            assert!(text.contains("alpha") && text.contains("beta") && !text.contains("<<<<<<<"), "{text}");
+        }
+        assert_eq!(read(&root, ".mcp.json").contains("mine"), settings.is_some());
+        assert_clean(&root, &cat);
+        let lock = read(&root, SHARED_LOCK);
+        rebuild(&root, &cat, &mut Sources::default()).unwrap();
+        assert_eq!(read(&root, SHARED_LOCK), lock);
+
+        // Both entries are still AgentEnv's to remove.
+        for name in ["alpha", "beta"] {
+            remove_mcp_server(&root, &cat, name, true, &mut Sources::default()).unwrap();
+        }
+        match settings {
+            Some(text) => {
+                assert_eq!(read(&root, ".codex/config.toml").trim(), text.trim());
+                assert!(read(&root, ".mcp.json").contains("mine"));
+            }
+            None => assert!(!root.join(".mcp.json").exists() && !root.join(".codex/config.toml").exists()),
+        }
+    }
+
+    // The user's own settings conflict as well.
+    let (_tmp, root) = merged(Some("model = \"mine\"\n"), true);
+    let before = read(&root, ".mcp.json");
+    let err = rebuild(&root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("Unresolved merge conflict in .mcp.json"), "{err}");
+    assert_eq!(read(&root, ".mcp.json"), before);
+    git(&root, &["checkout", "-q", "--theirs", "--", ".mcp.json"]);
+    rebuild(&root, &cat, &mut Sources::default()).unwrap();
+    let text = read(&root, ".mcp.json");
+    assert!(text.contains("alpha") && text.contains("beta") && text.contains("theirs"), "{text}");
+    assert_clean(&root, &cat);
 }
 
 #[test]

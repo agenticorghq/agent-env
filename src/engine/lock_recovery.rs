@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::engine::conflicts::{Decision, OnDisk, Resolution, on_disk, unchanged};
+use crate::engine::mcp::{MCP_RECEIPT_KIND, merge_mcp_receipts, settle_mcp_conflict};
 use crate::engine::model::{
     Catalog, DeclaredSkill, Manifest, NativePlugin, Recipe, RecipeScope, expand, stable_key,
     validate_manifest, validate_manifest_value,
@@ -363,6 +364,10 @@ fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Resul
     merged.skills = merge_entries(&base.skills, &ours.skills, &theirs.skills, |s| {
         format!("skill {} at {}", s.name, s.path)
     }, undecided)?;
+    merged.mcp = merge_entries(&base.mcp, &ours.mcp, &theirs.mcp, |s| {
+        format!("MCP server {}", s.name)
+    }, undecided)?;
+    merged.mcp.sort_by(|a, b| a.name.cmp(&b.name));
     merged.plugins = merge_entries(&base.plugins, &ours.plugins, &theirs.plugins, |p| {
         format!("plugin {} for {}", p.id, p.agent)
     }, undecided)?;
@@ -879,6 +884,20 @@ fn merged_files(
             OnDisk::Entry(entry @ Some(SnapshotEntry::File { .. })) => snap_text(&entry)?,
             _ => String::new(),
         };
+        if records[0].kind == MCP_RECEIPT_KIND {
+            let mut text = text;
+            if is_conflicted(root, &sources, path, &text)? {
+                let settled = both_readings(&text).and_then(|r| settle_mcp_conflict(path, &r, &records));
+                text = settled.ok_or_else(|| unresolved(path, "Resolve its conflict markers and keep the servers of both branches"))?;
+                regenerate.insert(path.clone(), Some(text.clone()));
+            }
+            let mut branches = Vec::new();
+            for s in sides.iter().filter(|s| merge.theirs.is_some() && !s.tree.revision.is_empty()) {
+                branches.push((committed(root, &s.tree, path)?, s.lock.files.get(path)));
+            }
+            files.insert(path.clone(), merge_mcp_receipts(path, &text, &records, &branches)?);
+            continue;
+        }
         let conflicted = is_conflicted(root, &sources, path, &text)?;
         let mut chosen = None;
         if !conflicted {

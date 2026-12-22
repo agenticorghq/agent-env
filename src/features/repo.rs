@@ -31,7 +31,7 @@ pub struct ApplyArgs {
     #[arg(long, conflicts_with_all = ["check", "validate"])]
     pub dry_run: bool,
 
-    /// Limit generated files to selected harnesses: claude, codex, antigravity, or all
+    /// Limit generated files to selected harnesses: claude, codex, antigravity, cursor, copilot, or all
     #[arg(long, value_name = "list", conflicts_with_all = ["check", "validate"])]
     pub harnesses: Option<String>,
 
@@ -253,6 +253,9 @@ pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliEr
             "declared {} {} ({})",
             p.plugin.agent, p.plugin.id, p.scope
         ))?;
+    }
+    for s in &data.mcp_servers {
+        ctx.println_out(&format!("mcp {} {}", s.name, s.endpoint()))?;
     }
     for (k, r) in &data.workspace_validations {
         let err_suffix = r
