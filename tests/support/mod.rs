@@ -12,7 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde_json::Value;
 
 use agent_env::engine::model::{
-    Catalog, GlobalCatalogSection, Manifest, NativePlugin, OverlayMeta, ProfileSpec, Skill,
+    Catalog, Manifest, NativePlugin, ProfileSpec, Skill, built_in_catalog,
 };
 use agent_env::shell::exec::resolve_executable;
 
@@ -118,44 +118,39 @@ pub fn commit(repo: &Path) -> String {
 }
 
 pub fn fixture_catalog() -> Catalog {
-    let profile = |description: &str| ProfileSpec {
-        description: description.to_string(),
+    let profile = ProfileSpec {
+        description: "Fixture".to_string(),
         extends: Vec::new(),
         skills: vec!["example".to_string()],
         agents: Vec::new(),
         plugins: Vec::new(),
     };
-    Catalog {
-        schema: None,
-        version: "fixture".to_string(),
-        protocol: Some("Protocol fixture".to_string()),
-        architecture: Some("Architecture fixture".to_string()),
-        global: GlobalCatalogSection {
-            harnesses: None,
-            skills: vec!["example".to_string()],
-            plugins: Vec::new(),
-            tools: Vec::new(),
-        },
-        skills: BTreeMap::from([(
-            "example".to_string(),
-            Skill {
-                name: "example".to_string(),
-                policy: "auto".to_string(),
-                git: None,
-                files: Some(BTreeMap::from([
-                    (
-                        "SKILL.md".to_string(),
-                        "---\nname: example\ndescription: Fixture\n---\nFixture\n".to_string(),
-                    ),
-                    ("references/details.md".to_string(), "Details\n".to_string()),
-                ])),
-            },
-        )]),
-        plugins: BTreeMap::new(),
-        specialists: BTreeMap::new(),
-        profiles: BTreeMap::from([("example".to_string(), profile("Fixture"))]),
-        overlay: OverlayMeta::default(),
-    }
+    let skill = Skill {
+        name: "example".to_string(),
+        policy: "auto".to_string(),
+        git: None,
+        files: Some(BTreeMap::from([
+            (
+                "SKILL.md".to_string(),
+                "---\nname: example\ndescription: Fixture\n---\nFixture\n".to_string(),
+            ),
+            ("references/details.md".to_string(), "Details\n".to_string()),
+        ])),
+    };
+    // Start from the built-in catalog so that new catalog fields do not break the fixture.
+    let mut catalog = built_in_catalog();
+    catalog.version = "fixture".to_string();
+    catalog.protocol = Some("Protocol fixture".to_string());
+    catalog.architecture = Some("Architecture fixture".to_string());
+    catalog.global.skills = vec!["example".to_string()];
+    catalog.global.library.clear();
+    catalog.global.plugins.clear();
+    catalog.global.tools.clear();
+    catalog.skills = BTreeMap::from([("example".to_string(), skill)]);
+    catalog.plugins.clear();
+    catalog.specialists.clear();
+    catalog.profiles = BTreeMap::from([("example".to_string(), profile)]);
+    catalog
 }
 
 /// A repository with the fixture profile and these plugins.

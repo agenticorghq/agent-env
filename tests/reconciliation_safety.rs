@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use agent_env::engine::model::{Catalog, DeclaredSkill, GitSource, Manifest};
+use agent_env::engine::model::{Catalog, DeclaredSkill, Manifest};
 use agent_env::engine::project::{
     ApplyProjectOptions, LOCAL_PATH, SHARED_LOCK, SHARED_PATH, apply_project,
     apply_project_with_hooks, check_project, install_project_profile, remove_project_profile,
@@ -21,7 +21,9 @@ use agent_env::engine::render::{BEGIN_MARKER, END_MARKER};
 use agent_env::engine::sources::{GitUrlResolver, Sources};
 use agent_env::engine::updater::{activate_candidate_bytes, restore_previous};
 use agent_env::shell::error::ShellError;
-use agent_env::shell::fs_tx::{Op, file_snap, recover, sha256_hex, snapshot, transaction, with_lock};
+use agent_env::shell::fs_tx::{
+    Op, file_snap, recover, sha256_hex, snapshot, transaction, with_lock,
+};
 
 mod support;
 use support::{
@@ -99,16 +101,13 @@ impl Repo {
         run_git(&upstream, &["init", "-q"]);
         let revision = commit(&upstream);
         let url = format!("file://{}", upstream.display());
-        let skill = DeclaredSkill {
-            name: "personal".to_string(),
-            path: ".".to_string(),
-            policy: "auto".to_string(),
-            git: GitSource {
-                repo: "example/skills".to_string(),
-                revision,
-                path: "skills/personal".to_string(),
-            },
-        };
+        let skill = serde_json::from_value(json!({
+            "name": "personal",
+            "path": ".",
+            "policy": "auto",
+            "git": { "repo": "example/skills", "revision": revision, "path": "skills/personal" },
+        }))
+        .unwrap();
         (skill, Arc::new(move |_: &str| url.clone()))
     }
 

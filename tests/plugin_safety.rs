@@ -827,7 +827,10 @@ fn f06_install_that_delivers_other_content_is_not_owned() {
     let f = Fixture::new();
     write(&f.state, "payload/unexpected.json", "{}");
 
-    f.apply_fails(only(vec![f.claude_plugin()]), "does not match pinned source");
+    f.apply_fails(
+        only(vec![f.claude_plugin()]),
+        "does not match pinned source",
+    );
     assert_eq!(f.receipt(CLAUDE_KEY)["owned"], false);
     assert_eq!(f.receipt(CLAUDE_KEY)["status"], "unverified");
 
