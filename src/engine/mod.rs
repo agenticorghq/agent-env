@@ -1,9 +1,11 @@
 pub mod catalog;
 pub mod git_exclude;
+pub mod git_source;
 pub mod global;
 pub mod model;
 pub mod plugins;
 pub mod project;
 pub mod render;
+pub mod skills;
 pub mod sources;
 pub mod updater;

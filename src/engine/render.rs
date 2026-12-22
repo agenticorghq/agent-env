@@ -539,6 +539,10 @@ fn compile_bundle(
     Ok(())
 }
 
+fn global_library_base(name: &str) -> String {
+    format!(".agent-env/library/skills/{name}")
+}
+
 pub fn compile_global(
     root: &Path,
     g: &GlobalRecipe,
@@ -566,12 +570,21 @@ pub fn compile_global(
             format!("{}\n", g.protocol)
         }
     } else {
-        [
-            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.",
-            "Load the `engineering-protocol` skill for general engineering/verification rules, and load the `architecture-rules` skill when designing or coding new modules/boundaries or performing code/architecture reviews.",
-            "",
-        ]
-        .join("\n")
+        let load = |name: &str| {
+            if g.skills.iter().any(|s| s.name == name && s.policy == "private") {
+                format!(
+                    "use the repository's `{name}` skill if it has one, otherwise read ~/{}/SKILL.md",
+                    global_library_base(name)
+                )
+            } else {
+                format!("load the `{name}` skill")
+            }
+        };
+        format!(
+            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.\nFor general engineering/verification rules, {}.\nWhen designing or coding new modules/boundaries or performing code/architecture reviews, {}.\n",
+            load("engineering-protocol"),
+            load("architecture-rules"),
+        )
     };
     if harnesses.contains("claude") {
         emit_text(&mut wanted, ".claude/CLAUDE.md".to_string(), &instructions, true, true)?;
@@ -594,8 +607,16 @@ pub fn compile_global(
 
     for s in &g.skills {
         let safe_name = validate_id(&s.name)?;
-        let base = format!(".agents/skills/{safe_name}");
+        let private = s.policy == "private";
+        let base = if private {
+            global_library_base(&safe_name)
+        } else {
+            format!(".agents/skills/{safe_name}")
+        };
         compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), true)?;
+        if private {
+            continue;
+        }
         for dir in &link_dirs {
             let p = format!("{dir}/{}", s.name);
             let rel = posix_relative(posix_dirname(&p), &base);

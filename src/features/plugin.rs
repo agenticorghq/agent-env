@@ -21,8 +21,8 @@ pub enum PluginCmd {
         /// Claude plugin@marketplace or Antigravity package name
         id: String,
 
-        /// Source GitHub repository (owner/repo)
-        #[arg(long, value_name = "owner/repo")]
+        /// Source repository (GitHub owner/repo or a Git URL)
+        #[arg(long, value_name = "owner/repo|url")]
         source: String,
 
         /// Target native agent (claude or antigravity; default: claude)

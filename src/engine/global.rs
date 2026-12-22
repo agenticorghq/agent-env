@@ -110,7 +110,11 @@ pub fn desired_global(catalog: &Catalog) -> Result<GlobalRecipe, ShellError> {
             .skills
             .get(s)
             .ok_or_else(|| ShellError::runtime(format!("Unknown global skill in catalog: {s}")))?;
-        skills.push(spec.clone());
+        let mut spec = spec.clone();
+        if catalog.global.library.contains(s) && !catalog.overlay.global_skills.contains(s) {
+            spec.policy = "private".to_string();
+        }
+        skills.push(spec);
     }
     Ok(GlobalRecipe {
         version: catalog.version.clone(),

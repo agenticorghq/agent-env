@@ -30,12 +30,14 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | `agent-env profile install <name> [--path <dir>] [--harnesses <list>] [--no-hooks]` / `profile remove <name> [--path <dir>] [--no-hooks]` | Persist and immediately reconcile or remove a profile |
 | `agent-env persona list [--json] \| show <name> [--json] \| create [name] [--prompt \| --stdin \| flags] [--replace]` | List, inspect, or create/enrich local personas (`alias: specialist`) |
 | `agent-env catalog create [--prompt \| --stdin] \| show [--json] \| remove <kind> <name> [--force]` | Manage multi-item local catalog overlays in `~/.agent-env/catalog.json` (`kind`: `profile`, `persona`/`specialist`, `skill`, `plugin`, `machine-skill`/`global-skill`, `machine-plugin`/`global-plugin`, `machine-tool`/`global-tool`) |
-| `agent-env skill list [--json] \| show <name> [--json] \| install\|remove ...` | List/inspect catalog skills or manage external Git skills |
+| `agent-env skill list [--json] \| show <name> [--json]` | List or inspect catalog skills |
+| `agent-env skill install <name\|owner/repo\|url> [--skill <name>] [--ref <branch\|tag>] [--list]` / `skill remove <name>` | Install one skill from the catalog or any Git repository, or remove it |
+| `agent-env skill outdated [names] [--check] [--json]` / `skill update [names] [--dry-run]` | Show or apply newer versions of installed skills (`--check` exits `0/1/2`) |
 | `agent-env plugin install\|remove ...` | Manage repo-scoped Claude plugins or Antigravity packages (shared or `--local`) |
 | `agent-env recover` | Recover an interrupted repository file transaction |
 | `agent-env machine apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-refresh] [--preview] [--no-tools \| --upgrade-tools]` | Update and reconcile your machine environment (alias: `global`; `--dry-run` previews changes) |
 | `agent-env machine info [--live] [--json]` | Inspect machine tools, skill receipts, declared plugins, and optional native inventory |
-| `agent-env machine skill list \| install \| remove ...` | Manage machine-level external Git skills in `~/.agent-env/catalog.json` |
+| `agent-env machine skill list \| install \| outdated \| update \| remove ...` | Manage machine-level skills in `~/.agent-env/catalog.json` |
 | `agent-env machine plugin list \| install \| remove ...` | Manage machine-level (user-scoped) Claude or Antigravity plugins |
 | `agent-env machine recover \| rollback` | Recover an interrupted machine transaction or restore the previous verified executable |
 | `agent-env version` | Print AgentEnv version and release SHA |
@@ -44,13 +46,51 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 
 ## Skills, plugins & runtime catalog overlays
 
-### Ad-hoc external skills & native plugins
+### Installing and updating skills
 
 ```sh
-# Public GitHub skill (isolated fetch: GIT_CONFIG_GLOBAL=/dev/null, GIT_TERMINAL_PROMPT=0)
-agent-env skill install owner/repo --skill example --source-path skills/example [--revision <40-sha>] [--manual] [--path <dir>] [--local]
-agent-env skill remove example [--path <dir>] [--local]
+agent-env skill install svelte-5                             # From the catalog, by name
+agent-env skill install owner/repo --list                    # What does this repository offer?
+agent-env skill install owner/repo --skill example           # Found by name; no path needed
+agent-env skill install https://github.com/owner/repo/tree/main/skills/example
+agent-env skill install https://gitlab.com/group/repo.git --skill example --ref v2
+agent-env skill install git@git.example.com:team/skills.git --skill example
 
+agent-env skill outdated                                     # What has a newer version?
+agent-env skill update [example] [--dry-run]                 # Move all of them, or one
+agent-env skill update example --ref v3                      # Follow another branch or tag
+agent-env skill remove example
+```
+
+All of these take `--path <dir>` for a component and `--local` for personal, git-ignored skills. `install` also takes `--manual`, `--source-path <dir>` when a name exists in several folders, and `--revision <sha>` for an exact commit.
+
+- **What is saved.** `.agents/env.json` records the repository, folder and exact commit. It also records `ref`, the branch or tag to follow. Without `ref`, updates follow the default branch. A skill installed with `--revision` and no `--ref` is pinned: `update` leaves it alone until you pass `--ref` or `--revision` for it. Skills declared by an older version have no `ref`, so they follow the default branch.
+- **What counts as an update.** Only a change to the skill's own files. Other commits in the same repository are ignored. If the folder moved, the skill is found again by name.
+- **What else changes.** Nothing. Installing, updating or removing one skill leaves every other locked skill as it is. `agent-env update` is the command that refreshes profile skills from the catalog.
+- **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog.
+
+### Private and non-GitHub repositories
+
+`owner/repo` means GitHub. Any other host works with a full `https://`, `ssh://` or `user@host:path` address, for skills and for plugins. `http://`, `file://` and addresses that contain a password are rejected.
+
+Each request first runs without any of your Git configuration. If that fails, agent-env tries again with your own access settings, and then with `GH_TOKEN` or `GITHUB_TOKEN` for github.com only:
+
+- **HTTPS** uses your Git credential helper. For GitHub, run `gh auth setup-git`.
+- **SSH** uses your agent and `~/.ssh/config`. The host must already be in `known_hosts`, because agent-env never prompts.
+- **Settings used** are `credential.*`, `url.*.insteadOf`, `core.sshCommand`, and the proxy, certificate and URL-scoped `extraHeader` settings under `http.*`. Hooks, aliases and everything else stay off.
+
+In CI, set `GITHUB_TOKEN`, or configure a credential helper or SSH key as you would for `git clone`. The login that `actions/checkout` leaves in the repository is not used.
+
+### Personal skills with the same name
+
+Claude Code runs a personal skill from `~/.claude/skills/` instead of a repository skill with the same name. To keep the locked version in charge:
+
+- `machine apply` writes `architecture-rules` and `engineering-protocol`, which every profile also installs, to `~/.agent-env/library/skills/`. Your global instructions point there for repositories that have no version of their own. To have one listed as a personal skill anyway, run `agent-env machine skill install <name>`.
+- For any other clash with different content, repository commands print a warning, and `agent-env info` lists it.
+
+### Native plugins
+
+```sh
 # Claude Code plugin (project or --local scope; pinned same-repo marketplace plugins only)
 agent-env plugin install supabase@supabase-agent-skills --source supabase/agent-skills [--local]
 

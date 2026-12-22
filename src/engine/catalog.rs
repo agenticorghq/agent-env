@@ -488,6 +488,7 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
                         "Private skill '{name}' cannot be installed in global.skills (private skills stay out of automatic discovery)"
                     )));
                 }
+                meta.global_skills.insert(name.clone());
                 extra.push(name);
             }
             merged.global.skills = dedup_preserve(merged.global.skills.iter().cloned().chain(extra));
@@ -1306,6 +1307,36 @@ pub fn set_global_harnesses(
     )
 }
 
+fn declare_global_skill(overlay: &mut Map<String, Value>, name: &str) -> Result<(), ShellError> {
+    let g = overlay
+        .entry("global".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap();
+    let incoming = Value::Array(vec![Value::String(name.to_string())]);
+    if let Some(merged) = merge_list_val(g.get("skills"), Some(&incoming), false, "global.skills")? {
+        g.insert(
+            "skills".to_string(),
+            Value::Array(merged.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(())
+}
+
+fn put_skills(overlay: &mut Map<String, Value>, specs: &[Skill]) -> Result<(), ShellError> {
+    let bucket = overlay
+        .entry("skills".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .unwrap();
+    for spec in specs {
+        let val = serde_json::to_value(spec)
+            .map_err(|e| ShellError::runtime(format!("Failed to serialize skill: {e}")))?;
+        bucket.insert(spec.name.clone(), val);
+    }
+    Ok(())
+}
+
 pub fn upsert_global_skill(
     root: &Path,
     base: &Catalog,
@@ -1318,36 +1349,37 @@ pub fn upsert_global_skill(
             spec.name
         )));
     }
-    let spec_val = serde_json::to_value(spec)
-        .map_err(|e| ShellError::runtime(format!("Failed to serialize skill: {e}")))?;
     mutate_overlay(
         root,
         base,
         |overlay| {
-            overlay
-                .entry("skills".to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .unwrap()
-                .insert(spec.name.clone(), spec_val);
-            let g = overlay
-                .entry("global".to_string())
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .unwrap();
-            let incoming = Value::Array(vec![Value::String(spec.name.clone())]);
-            if let Some(merged) =
-                merge_list_val(g.get("skills"), Some(&incoming), false, "global.skills")?
-            {
-                g.insert(
-                    "skills".to_string(),
-                    Value::Array(merged.into_iter().map(Value::String).collect()),
-                );
-            }
-            Ok(())
+            put_skills(overlay, std::slice::from_ref(spec))?;
+            declare_global_skill(overlay, &spec.name)
         },
         false,
     )
+}
+
+/// Install a skill that is already in the active catalog for every repository on this machine.
+pub fn add_global_catalog_skill(
+    root: &Path,
+    base: &Catalog,
+    raw_name: &str,
+) -> Result<MutateOverlayResult, ShellError> {
+    let name = validate_id(raw_name)?;
+    mutate_overlay(root, base, |overlay| declare_global_skill(overlay, &name), false)
+}
+
+/// Replace skill definitions that the overlay already holds.
+pub fn replace_overlay_skills(
+    root: &Path,
+    base: &Catalog,
+    specs: &[Skill],
+) -> Result<MutateOverlayResult, ShellError> {
+    for spec in specs {
+        validate_skill(spec)?;
+    }
+    mutate_overlay(root, base, |overlay| put_skills(overlay, specs), false)
 }
 
 pub fn upsert_global_plugin(
