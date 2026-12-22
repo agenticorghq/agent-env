@@ -218,6 +218,9 @@ fn keeps_hand_written_config_and_restores_it_exactly() {
 fn refuses_to_replace_entries_it_does_not_own() {
     let repo = Repo::new();
     let mine = r#"{"mcpServers":{"docs":{"command":"mine"}}}"#;
+    // Claude Code treats a remote server without a type as broken, so it is not equivalent.
+    repo.write(".mcp.json", r#"{"mcpServers":{"docs":{"url":"https://docs.example.com/mcp"}}}"#);
+    repo.mcp(&["add", "docs", "--url", "https://docs.example.com/mcp"]).failure();
     repo.write(".mcp.json", mine);
     let add = ["add", "docs", "--url", "https://docs.example.com/mcp"];
     repo.mcp(&add)
@@ -232,6 +235,79 @@ fn refuses_to_replace_entries_it_does_not_own() {
     repo.mcp(&add).success();
     repo.mcp(&["remove", "docs"]).success();
     assert_eq!(repo.text(".mcp.json"), same);
+
+    // So are other spellings of the same server.
+    for same in [
+        r#"{"mcpServers":{"pw":{"type":"stdio","command":"npx","args":["x"],"env":{}}}}"#,
+        r#"{"mcpServers":{"pw":{"command":"npx","args":["x"],"timeout":5}}}"#,
+    ] {
+        repo.write(".mcp.json", same);
+        repo.mcp(&["add", "pw", "--", "npx", "x"]).success();
+        repo.mcp(&["remove", "pw"]).success();
+        assert_eq!(repo.text(".mcp.json"), same);
+    }
+}
+
+#[test]
+fn keeps_settings_that_agents_save_inside_a_managed_entry() {
+    let repo = Repo::new();
+    repo.mcp(&["add", "docs", "--url", "https://docs.example.com/mcp"]).success();
+    // Codex stores "always allow" in the project config that defines the server.
+    let approval = "\n[mcp_servers.docs.tools.search]\napproval_mode = \"approve\"\n";
+    let approved = repo.text(".codex/config.toml") + approval;
+    repo.write(".codex/config.toml", &approved);
+    repo.run(&["apply", "--check"]).success();
+    repo.mcp(&["add", "docs", "--replace", "--url", "https://new.example.com/mcp"]).success();
+    assert_eq!(
+        repo.text(".codex/config.toml"),
+        approved.replace("docs.example", "new.example")
+    );
+    repo.mcp(&["remove", "docs"]).success();
+    assert!(!repo.exists(".codex/config.toml"));
+}
+
+#[test]
+fn a_deleted_or_edited_entry_can_be_resolved() {
+    let repo = Repo::new();
+    repo.mcp(&["add", "a", "--", "a"]).success();
+    repo.mcp(&["add", "b", "--", "b"]).success();
+    let both = repo.json(".mcp.json");
+    let only_b = r#"{"mcpServers":{"b":{"type":"stdio","command":"b"}}}"#;
+
+    repo.write(".mcp.json", only_b);
+    repo.run(&["apply", "--no-hooks"]).success();
+    assert_eq!(repo.json(".mcp.json"), both);
+    repo.write(".mcp.json", only_b);
+    repo.mcp(&["remove", "a"]).success();
+
+    repo.write(".mcp.json", &only_b.replace(r#""b"}"#, r#""b2"}"#));
+    repo.mcp(&["remove", "b"])
+        .failure()
+        .stderr(predicate::str::contains("(MCP server b)"))
+        .stderr(predicate::str::contains("delete the b entry"));
+    repo.mcp(&["add", "b", "--replace", "--", "b2"]).success();
+    repo.run(&["apply", "--check"]).success();
+    repo.mcp(&["remove", "b"]).success();
+    assert!(!repo.exists(".mcp.json"));
+}
+
+#[test]
+fn keeps_line_endings_and_refuses_other_encodings() {
+    let repo = Repo::new();
+    let crlf = "# mine\r\nmodel = \"x\"\r\n";
+    repo.write(".codex/config.toml", crlf);
+    repo.mcp(&["add", "a", "--", "a"]).success();
+    let text = repo.text(".codex/config.toml");
+    assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
+    repo.mcp(&["remove", "a"]).success();
+    assert_eq!(repo.text(".codex/config.toml"), crlf);
+
+    let latin1 = b"# caf\xe9\n";
+    fs::write(repo.dir.path().join(".codex/config.toml"), latin1).unwrap();
+    repo.mcp(&["add", "a", "--", "a"])
+        .failure()
+        .stderr(predicate::str::contains("not UTF-8"));
+    assert_eq!(fs::read(repo.dir.path().join(".codex/config.toml")).unwrap(), latin1);
 }
 
 #[test]
@@ -303,6 +379,16 @@ fn never_commits_a_secret_or_an_untranslatable_value() {
         (local(&["--api-key", "v"]), "'--api-key' looks like a secret"),
         (local(&["--apiKey=v"]), "'--apiKey' looks like a secret"),
         (local(&["postgres://u:p@host/db"]), "URL with a password"),
+        (local(&["run", "-e", "GITHUB_TOKEN=v"]), "GITHUB_TOKEN looks like a secret"),
+        (local(&["--header", "Authorization:v"]), "Authorization looks like a secret"),
+        (local(&["https://example.com/mcp?token=v"]), "'token' in a URL"),
+        (local(&["-t", "ghp_v"]), "looks like a credential"),
+        (local(&["Bearer v"]), "looks like a credential"),
+        (McpServer { env: map("GH_PAT", "v"), ..local(&[]) }, "--env-var GH_PAT"),
+        (McpServer { env: map("OPENAI", "sk-proj-v"), ..local(&[]) }, "looks like a credential"),
+        (McpServer { headers: map("X-Auth", "v"), ..remote(ok) }, "--header-env"),
+        (remote("https://example.com/ghp_v/mcp"), "looks like a credential"),
+        (McpServer { name: "workspace".into(), ..local(&[]) }, "Claude Code reserves"),
         (local(&["${HOME}/x"]), "not every agent expands"),
         (local(&["a\nb"]), "one line"),
         (McpServer { headers: map("Authorization", "v"), ..remote(ok) }, "--bearer-env"),
@@ -319,12 +405,18 @@ fn never_commits_a_secret_or_an_untranslatable_value() {
         (McpServer { env: map("A", "v"), ..remote(ok) }, "need a command"),
         (remote("https://u:p@example.com/"), "must not contain credentials"),
         (remote("ftp://example.com/"), "http:// or https://"),
-        (remote("https://example.com/?api_key=v"), "'api_key' in the URL"),
+        (remote("https://example.com/?api_key=v"), "'api_key' in a URL"),
     ] {
         let err = server.validate().expect_err(expected).to_string();
         assert!(err.contains(expected), "{server:?}: {err}");
     }
-    local(&["--token-file", "x", "--verbose"]).validate().unwrap();
+    for args in [
+        &["--token-file", "x", "--verbose"][..],
+        &["run", "-e", "GITHUB_TOKEN", "LOG=info", "sk-learn-mcp-server", "host:80"],
+        &["https://example.com/a?mode=b"],
+    ] {
+        local(args).validate().unwrap();
+    }
     remote("https://example.com/@scope/mcp?team=a").validate().unwrap();
 }
 
@@ -338,7 +430,7 @@ fn lock_cannot_claim_a_whole_config_file() {
     for (path, receipt) in [
         (".codex/config.toml", json!({"hash": "0".repeat(64), "owned": true, "kind": "file"})),
         (".codex/config.toml", json!({"hash": "0".repeat(64), "owned": true, "kind": "mcp"})),
-        ("AGENTS.md", json!({"hash": "0".repeat(64), "owned": true, "kind": "mcp", "entries": {"a": true}})),
+        ("AGENTS.md", json!({"hash": "0".repeat(64), "owned": true, "kind": "mcp", "entries": {"a": {"hash": "0".repeat(64), "owned": true}}})),
     ] {
         let mut forged = lock.clone();
         forged["files"][path] = receipt;

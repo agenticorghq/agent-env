@@ -20,7 +20,7 @@ Differing unmanaged files and externally modified managed content are preserved 
 
 ## MCP servers, hooks and permissions
 
-MCP server declarations use the subset that agents share: a command or a streamable HTTP URL, fixed values, and names of environment variables. General `${VAR}` templates are rejected because Codex and Antigravity cannot express them. The config files involved also hold unrelated settings, so receipts of kind `mcp` record individual server names and hash only those entries. A lock cannot claim such a file as a whole.
+MCP server declarations use the subset that agents share: a command or a streamable HTTP URL, fixed values, and names of environment variables. General `${VAR}` templates are rejected because Codex and Antigravity cannot express them. The config files involved also hold unrelated settings, so receipts of kind `mcp` record individual servers and hash only the keys that AgentEnv writes. A lock cannot claim such a file as a whole, and servers are always generated from the reviewed manifest, never from the lock.
 
 Hooks and permissions are deliberately not translated. Agents differ in event names, payloads, matching rules and what happens on failure, so a translated deny rule could silently stop denying in one of them. Configure these in each agent directly.
 

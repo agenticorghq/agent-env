@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::engine::mcp::{MCP_RECEIPT_KIND, is_mcp_path, mcp_receipt_actual};
+use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
     GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
@@ -44,9 +44,9 @@ pub struct Receipt {
     pub bundle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
-    /// Managed MCP server names in this file; `true` when AgentEnv wrote the entry.
+    /// Managed MCP servers in this file, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entries: Option<BTreeMap<String, bool>>,
+    pub entries: Option<BTreeMap<String, McpEntryReceipt>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +208,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 Some(b)
             }
         };
-        let entries: Option<BTreeMap<String, bool>> = match r_obj.get("entries") {
+        let entries: Option<BTreeMap<String, McpEntryReceipt>> = match r_obj.get("entries") {
             None => None,
             Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
                 ShellError::runtime(format!("Invalid MCP server receipt: {p}"))

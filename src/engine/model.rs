@@ -199,8 +199,6 @@ pub struct Recipe {
     pub harnesses: Option<Vec<String>>,
     pub scopes: Vec<RecipeScope>,
     pub plugins: Vec<NativePlugin>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp: Vec<McpServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,7 +790,6 @@ pub fn build_recipe(
         harnesses,
         scopes: scopes.into_values().collect(),
         plugins: filtered_plugins,
-        mcp: manifest.mcp.clone(),
     })
 }
 
@@ -887,9 +884,6 @@ pub fn validate_recipe_value(raw: &Value, global: bool) -> Result<(), ShellError
         if has_harnesses {
             expected.push("harnesses");
         }
-        if obj.contains_key("mcp") {
-            expected.push("mcp");
-        }
         let mut actual: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
         actual.sort();
         expected.sort();
@@ -983,7 +977,6 @@ pub fn validate_repo_recipe(r: &Recipe) -> Result<(), ShellError> {
     }
     let mut m = Manifest::empty();
     m.plugins = r.plugins.clone();
-    m.mcp = r.mcp.clone();
     validate_manifest(&m, false)?;
     Ok(())
 }

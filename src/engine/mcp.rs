@@ -18,11 +18,30 @@ use crate::engine::render::{Lock, Receipt, ReconcileResult};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, format_json_pretty, parse_json_file, same_snap,
-    snap_text, snapshot,
+    snap_bytes, snapshot,
 };
 
 /// Receipt kind for a file in which only the listed server entries are managed.
 pub const MCP_RECEIPT_KIND: &str = "mcp";
+
+/// Names that Claude Code skips in project config.
+const CLAUDE_RESERVED_NAMES: [&str; 3] = ["workspace", "claude-in-chrome", "computer-use"];
+
+/// Keys that AgentEnv writes. Others in the same entry belong to the user or the agent: Codex, for
+/// example, saves "always allow" tool approvals there.
+const MANAGED_KEYS: [&str; 11] = [
+    "type",
+    "command",
+    "args",
+    "env",
+    "env_vars",
+    "url",
+    "serverUrl",
+    "headers",
+    "bearer_token_env_var",
+    "http_headers",
+    "env_http_headers",
+];
 
 static ENV_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]*$").unwrap());
@@ -30,6 +49,17 @@ static HEADER_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]*$").unwrap());
 static URL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^https?://[^/?#\s@]+(?:[/?#]\S*)?$").unwrap());
+static ASSIGNMENT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_-]*)=.").unwrap());
+static HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z][A-Za-z0-9-]*):\s*\S").unwrap());
+/// Well-known credential shapes. Best effort: most secrets have no recognizable form.
+static CREDENTIAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[^A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|sk-(?:ant|proj|svcacct)-|sk-[A-Za-z0-9_]{16}|xox[abeprs]-|AKIA[0-9A-Z]{12}|AIza[A-Za-z0-9_-]{20}|(?i:bearer)\s+\S)",
+    )
+    .unwrap()
+});
 static URL_PASSWORD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"://[^/\s:@]*:[^/\s@]+@").unwrap());
 
@@ -58,6 +88,15 @@ pub struct McpServer {
     pub bearer_env: Option<String>,
 }
 
+/// What AgentEnv recorded about one server entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpEntryReceipt {
+    pub hash: String,
+    /// False for an entry that already existed with the same meaning.
+    pub owned: bool,
+}
+
 impl McpServer {
     pub fn reads_environment(&self) -> bool {
         !self.env_vars.is_empty() || !self.header_env.is_empty() || self.bearer_env.is_some()
@@ -82,6 +121,12 @@ impl McpServer {
 
     pub fn validate(&self) -> Result<(), ShellError> {
         validate_id(&self.name)?;
+        if CLAUDE_RESERVED_NAMES.contains(&self.name.as_str()) {
+            return Err(ShellError::runtime(format!(
+                "Claude Code reserves the MCP server name {}; choose another",
+                self.name
+            )));
+        }
         let fail = |detail: String| {
             Err(ShellError::runtime(format!(
                 "MCP server {}: {detail}",
@@ -110,16 +155,6 @@ impl McpServer {
                             .to_string(),
                     );
                 }
-                let query = url.split_once('?').map_or("", |(_, q)| q);
-                let query = query.split('#').next().unwrap_or_default();
-                for pair in query.split('&') {
-                    let key = pair.split('=').next().unwrap_or_default();
-                    if names_a_secret(key) {
-                        return fail(format!(
-                            "'{key}' in the URL looks like a secret, and this file is committed; send it in a header with --header-env"
-                        ));
-                    }
-                }
             }
             _ => return fail("needs either a command or a URL".to_string()),
         }
@@ -141,6 +176,17 @@ impl McpServer {
                     "'{text}' uses ${{...}}, which not every agent expands; name the variable with --env-var, --header-env or --bearer-env"
                 ));
             }
+            if CREDENTIAL_RE.is_match(text) {
+                return fail(
+                    "a value looks like a credential, and this file is committed; keep it in an environment variable and pass its name"
+                        .to_string(),
+                );
+            }
+            if let Some(key) = secret_query_key(text) {
+                return fail(format!(
+                    "'{key}' in a URL looks like a secret, and this file is committed; send it in a header with --header-env, or pass it with --env-var"
+                ));
+            }
             if URL_PASSWORD_RE.is_match(text) {
                 return fail(
                     "a value contains a URL with a password, and this file is committed; pass it with --env-var"
@@ -150,6 +196,17 @@ impl McpServer {
         }
         for (i, arg) in self.args.iter().enumerate() {
             let Some(flag) = arg.strip_prefix("--") else {
+                let name = |re: &Regex| {
+                    re.captures(arg).and_then(|c| c.get(1)).map(|m| m.as_str())
+                };
+                let secret = name(&ASSIGNMENT_RE)
+                    .filter(|n| names_a_secret(n))
+                    .or_else(|| name(&HEADER_RE).filter(|n| is_secret_header(n)));
+                if let Some(name) = secret {
+                    return fail(format!(
+                        "the value of {name} looks like a secret, and this file is committed; pass it with --env-var"
+                    ));
+                }
                 continue;
             };
             let (flag, has_value) = match flag.split_once('=') {
@@ -197,11 +254,7 @@ impl McpServer {
                 return fail(format!("header {name} is set more than once"));
             }
         }
-        if let Some(name) = self.headers.keys().find(|k| {
-            names_a_secret(k)
-                || ["authorization", "proxy-authorization", "cookie"]
-                    .contains(&k.to_ascii_lowercase().as_str())
-        }) {
+        if let Some(name) = self.headers.keys().find(|k| is_secret_header(k)) {
             return fail(format!(
                 "header {name} looks like a secret, and this file is committed; use --header-env or --bearer-env"
             ));
@@ -278,10 +331,28 @@ impl McpServer {
 fn names_a_secret(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let last = lower.rsplit(['_', '-', '.']).next().unwrap_or_default();
-    ["token", "secret", "password", "passwd", "credential", "credentials", "key"].contains(&last)
+    ["token", "secret", "password", "passwd", "credential", "credentials", "key", "pat"].contains(&last)
         || ["apikey", "accesstoken", "authtoken", "clientsecret"]
             .iter()
             .any(|s| last.ends_with(s))
+}
+
+fn is_secret_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    names_a_secret(name)
+        || lower.ends_with("authorization")
+        || ["auth", "cookie"].contains(&lower.rsplit('-').next().unwrap_or_default())
+}
+
+/// First query parameter with a secret-looking name, in any URL inside `text`.
+fn secret_query_key(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once("://")?;
+    let (_, query) = rest.split_once('?')?;
+    query
+        .split(['&', '#'])
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, _)| key)
+        .find(|key| names_a_secret(key))
 }
 
 pub fn validate_servers(servers: &[McpServer]) -> Result<(), ShellError> {
@@ -393,11 +464,23 @@ impl Doc {
         }
     }
 
+    /// Writes the managed keys of an entry and leaves its other keys alone.
     fn set(&mut self, name: &str, entry: &Value) {
+        let wanted = entry.as_object().into_iter().flatten();
+        let stale = MANAGED_KEYS.iter().filter(|k| entry.get(**k).is_none());
         match self {
             Self::Json(root) => {
                 let servers = root.entry("mcpServers").or_insert_with(|| json!({}));
-                servers[name] = entry.clone();
+                let slot = &mut servers[name];
+                if !slot.is_object() {
+                    *slot = json!({});
+                }
+                if let Some(slot) = slot.as_object_mut() {
+                    stale.for_each(|key| {
+                        slot.shift_remove(*key);
+                    });
+                    slot.extend(wanted.map(|(k, v)| (k.clone(), v.clone())));
+                }
             }
             Self::Toml(doc) => {
                 let servers = doc.entry("mcp_servers").or_insert_with(|| {
@@ -405,12 +488,19 @@ impl Doc {
                     table.set_implicit(true);
                     Item::Table(table)
                 });
-                let mut table = Table::new();
-                for (key, value) in entry.as_object().into_iter().flatten() {
-                    table.insert(key, Item::Value(json_to_toml(value)));
+                let Some(servers) = servers.as_table_like_mut() else {
+                    return;
+                };
+                if !servers.get(name).is_some_and(Item::is_table_like) {
+                    servers.insert(name, Item::Table(Table::new()));
                 }
-                if let Some(servers) = servers.as_table_like_mut() {
-                    servers.insert(name, Item::Table(table));
+                if let Some(slot) = servers.get_mut(name).and_then(Item::as_table_like_mut) {
+                    stale.for_each(|key| {
+                        slot.remove(key);
+                    });
+                    for (key, value) in wanted {
+                        slot.insert(key, Item::Value(json_to_toml(value)));
+                    }
                 }
             }
         }
@@ -495,11 +585,49 @@ fn toml_to_json(item: &Item) -> Value {
     }
 }
 
-fn entries_hash(doc: &Doc, names: &BTreeMap<String, bool>) -> Result<Option<String>, ShellError> {
-    let found: BTreeMap<&String, Value> = names
-        .keys()
-        .filter_map(|name| doc.get(name).map(|v| (name, v)))
+/// The managed part of an entry, with equivalent spellings made equal.
+fn managed_part(path: &str, entry: &Value) -> Value {
+    let Some(entry) = entry.as_object() else {
+        return entry.clone();
+    };
+    let is_empty = |v: &Value| {
+        v.as_array().is_some_and(Vec::is_empty) || v.as_object().is_some_and(Map::is_empty)
+    };
+    let mut out: Map<String, Value> = entry
+        .iter()
+        .filter(|(k, v)| MANAGED_KEYS.contains(&k.as_str()) && !is_empty(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let transport = match out.get("type").and_then(Value::as_str) {
+        Some("local") => Some("stdio"),
+        Some("streamable-http") => Some("http"),
+        None if !out.contains_key("type") && out.contains_key("command") => Some("stdio"),
+        // Claude Code needs the type of a remote server; Cursor does not.
+        None if !out.contains_key("type") && path == ".cursor/mcp.json" => Some("http"),
+        _ => None,
+    };
+    if let Some(transport) = transport {
+        out.insert("type".into(), json!(transport));
+    }
+    Value::Object(out)
+}
+
+fn entry_hash(path: &str, entry: &Value) -> Result<String, ShellError> {
+    stable_key(&managed_part(path, entry))
+}
+
+/// Hash of the listed entries as they are in the file, or `None` when none of them is there.
+fn combined_hash<'a>(
+    path: &str,
+    doc: &Doc,
+    names: impl Iterator<Item = &'a String>,
+) -> Result<Option<String>, ShellError> {
+    let mut found = BTreeMap::new();
+    for name in names {
+        if let Some(entry) = doc.get(name) {
+            found.insert(name, entry_hash(path, &entry)?);
+        }
+    }
     if found.is_empty() {
         return Ok(None);
     }
@@ -509,7 +637,8 @@ fn entries_hash(doc: &Doc, names: &BTreeMap<String, bool>) -> Result<Option<Stri
 fn read_text(path: &str, snap: &Snapshot) -> Result<String, ShellError> {
     match snap {
         None => Ok(String::new()),
-        Some(SnapshotEntry::File { .. }) => snap_text(snap),
+        Some(SnapshotEntry::File { .. }) => String::from_utf8(snap_bytes(snap)?)
+            .map_err(|_| ShellError::runtime(format!("Cannot edit {path}: it is not UTF-8 text"))),
         Some(_) => Err(ShellError::runtime(format!(
             "MCP config is not a regular file: {path}"
         ))),
@@ -523,7 +652,7 @@ pub fn mcp_receipt_actual(
     receipt: &Receipt,
 ) -> Result<Option<String>, ShellError> {
     let doc = Doc::parse(path, &read_text(path, snap)?)?;
-    entries_hash(&doc, receipt.entries.as_ref().unwrap_or(&BTreeMap::new()))
+    combined_hash(path, &doc, receipt.entries.iter().flat_map(BTreeMap::keys))
 }
 
 pub fn reconcile_mcp(
@@ -558,39 +687,58 @@ pub fn reconcile_mcp(
 
         let before = snapshot(root, path)?;
         result.observations.insert(path.to_string(), before.clone());
-        let mut doc = Doc::parse(path, &read_text(path, &before)?)?;
+        let text = read_text(path, &before)?;
+        let mut doc = Doc::parse(path, &text)?;
         let no_entries = BTreeMap::new();
         let prior = previous.and_then(|r| r.entries.as_ref()).unwrap_or(&no_entries);
-        if let Some(receipt) = previous
-            && entries_hash(&doc, prior)?.is_some_and(|hash| hash != receipt.hash)
-        {
-            return Err(ShellError::runtime(format!(
-                "Managed resource modified outside AgentEnv: {path}"
-            )));
-        }
+        let edited = |name: &str| {
+            ShellError::runtime_with_help(
+                format!("Managed resource modified outside AgentEnv: {path} (MCP server {name})"),
+                format!("Undo the edit, or delete the {name} entry, then run the command again"),
+            )
+        };
 
         let mut changed = false;
         let mut entries = BTreeMap::new();
         for (name, entry) in &desired {
-            let was_owned = prior.get(*name) == Some(&true);
+            let hash = entry_hash(path, entry)?;
+            let known = prior.get(*name);
             let owned = match doc.get(name) {
-                Some(found) if found == *entry => was_owned,
-                Some(_) if !was_owned => {
-                    return Err(ShellError::runtime_with_help(
-                        format!("{path} already has a different MCP server named {name}"),
-                        "AgentEnv did not write that entry. Rename or remove it, or choose another name",
-                    ));
+                Some(found) => {
+                    let found = entry_hash(path, &found)?;
+                    let was_owned = known.is_some_and(|k| k.owned);
+                    if found != hash {
+                        match known {
+                            Some(k) if k.hash != found => return Err(edited(name)),
+                            Some(k) if k.owned => {}
+                            _ => {
+                                return Err(ShellError::runtime_with_help(
+                                    format!("{path} already has a different MCP server named {name}"),
+                                    "AgentEnv did not write that entry. Rename or remove it, or choose another name",
+                                ));
+                            }
+                        }
+                        doc.set(name, entry);
+                        changed = true;
+                    }
+                    was_owned
                 }
-                _ => {
+                None => {
                     doc.set(name, entry);
                     changed = true;
                     true
                 }
             };
-            entries.insert((*name).to_string(), owned);
+            entries.insert((*name).to_string(), McpEntryReceipt { hash, owned });
         }
-        for (name, owned) in prior {
-            if *owned && !desired.contains_key(name.as_str()) && doc.get(name).is_some() {
+        for (name, known) in prior {
+            if !known.owned || desired.contains_key(name.as_str()) {
+                continue;
+            }
+            if let Some(found) = doc.get(name) {
+                if entry_hash(path, &found)? != known.hash {
+                    return Err(edited(name));
+                }
                 doc.remove(name);
                 changed = true;
             }
@@ -598,12 +746,12 @@ pub fn reconcile_mcp(
 
         let created =
             before.is_none() || previous.is_some_and(|r| r.created == Some(true));
-        if let Some(hash) = entries_hash(&doc, &entries)? {
+        if let Some(hash) = combined_hash(path, &doc, entries.keys())? {
             result.records.insert(
                 path.to_string(),
                 Receipt {
                     hash,
-                    owned: entries.values().any(|owned| *owned),
+                    owned: entries.values().any(|e| e.owned),
                     kind: MCP_RECEIPT_KIND.to_string(),
                     bundle: None,
                     created: Some(created),
@@ -621,7 +769,11 @@ pub fn reconcile_mcp(
                 Some(SnapshotEntry::File { mode, .. }) => *mode,
                 _ => 0o644,
             };
-            file_snap(doc.render()?.as_bytes(), mode)
+            let mut rendered = doc.render()?.replace("\r\n", "\n");
+            if text.contains("\r\n") {
+                rendered = rendered.replace('\n', "\r\n");
+            }
+            file_snap(rendered.as_bytes(), mode)
         };
         if !same_snap(&before, &after) {
             result.operations.push(Op {

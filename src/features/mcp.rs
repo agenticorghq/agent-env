@@ -27,6 +27,7 @@ pub enum McpCmd {
     /// Add an MCP server to every selected agent's project config
     #[command(
         alias = "install",
+        override_usage = "agent-env mcp add <NAME> --url <URL> [OPTIONS]\n       agent-env mcp add <NAME> [OPTIONS] -- <COMMAND> [ARGS]...",
         group(ArgGroup::new("endpoint").required(true).args(["url", "command"])),
         after_help = "Examples:\n  agent-env mcp add playwright -- npx -y @playwright/mcp@latest\n  agent-env mcp add github --url https://api.githubcopilot.com/mcp/ --bearer-env GITHUB_TOKEN"
     )]

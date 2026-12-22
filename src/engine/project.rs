@@ -335,7 +335,6 @@ pub fn resolve_recipe(
                     harnesses,
                     scopes,
                     plugins,
-                    mcp: m.mcp.clone(),
                 });
             }
 
@@ -545,7 +544,7 @@ pub fn apply_project(
 
     let sp = reconcile(root, &sw, &current.shared_lock, false)?;
     let lp = reconcile(root, &lw, &current.local_lock, false)?;
-    let mp = reconcile_mcp(root, &sr.mcp, sr.harnesses.as_deref(), &current.shared_lock)?;
+    let mp = reconcile_mcp(root, &shared.mcp, shared.harnesses.as_deref(), &current.shared_lock)?;
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(sp.operations);
     ops.extend(lp.operations);
@@ -1376,7 +1375,7 @@ pub fn inspect_project(
         profiles,
         local_skills: cur.local.skills,
         desired_plugins,
-        mcp_servers: s.mcp.clone(),
+        mcp_servers: cur.shared.mcp,
         workspace_validations,
         native_receipts: receipts,
         live_native,
