@@ -1,6 +1,12 @@
 # AgentEnv
 
-AgentEnv is **Desired State Configuration (DSC) for your coding agents**—keeping **Claude Code**, **Codex**, **Google Antigravity**, **Cursor**, and **GitHub Copilot** skills, personas, MCP servers, and instructions in sync across your repositories. Instead of manually copying prompt files, specialist definitions, and `AGENTS.md`/`CLAUDE.md` boilerplate between projects, you declare stack profiles (like `rust-backend`, `svelte`, or `react-native`) at the repo root or per monorepo directory and let AgentEnv reconcile the exact native files each agent expects.
+AgentEnv gives your coding agents the same setup in every repository. It installs and updates skills, personas (subagents), MCP servers, and `AGENTS.md`/`CLAUDE.md` instructions for **Claude Code**, **Codex**, **Google Antigravity**, **Cursor**, and **GitHub Copilot**.
+
+Each agent reads its own files in its own format, so people copy these between projects and the copies drift apart. With AgentEnv you name a stack profile (like `rust-backend`, `svelte`, or `react-native`) for a repository or for each part of a monorepo, and it writes the files each agent expects.
+
+- **For you:** one command per repository and one per machine, with a safe way to undo.
+- **For a team:** commit the setup, and everyone who clones the repository gets the same one. A [CI check](#5-check-it-in-ci) catches drift.
+- **For an organization:** use the same standards across repositories with different stacks.
 
 Under the hood, AgentEnv is a single standalone CLI with a built-in catalog of composable profiles, on-demand skills, and specialist personas—which you can enrich locally at any time without rebuilding. When you install or apply a profile, it saves your declaration in `.agents/env.json`, locks the resolved content in `.agents/env.lock.json`, and reconciles `.agents/`, `.claude/`, `.codex/`, and marked instruction blocks safely without overwriting your own files or running any background daemon.
 
@@ -9,6 +15,15 @@ Under the hood, AgentEnv is a single standalone CLI with a built-in catalog of c
 ```sh
 curl -fsSL https://raw.githubusercontent.com/agenticorghq/agent-env/main/install.sh | sh
 ```
+
+Or with Homebrew, on macOS or Linux:
+
+```sh
+brew tap agenticorghq/agent-env https://github.com/agenticorghq/agent-env
+brew install agenticorghq/agent-env/agent-env
+```
+
+Update a script install with `agent-env machine apply`, and a Homebrew install with `brew upgrade agent-env`.
 
 ## 2. First-time machine setup (optional)
 
@@ -63,6 +78,28 @@ agent-env profile create    # Guided prompt for your coding agent
 agent-env persona create    # Guided prompt for a custom persona
 agent-env catalog create    # Guided prompt for a full bundle
 ```
+
+## 5. Check it in CI
+
+Fail a pull request when the committed agent files no longer match the lock:
+
+```yaml
+# .github/workflows/agent-env.yml
+name: AgentEnv
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: agenticorghq/agent-env@main
+        with:
+          version: v0.2.0
+```
+
+`version` is the AgentEnv release to run; leave it out for the latest one. See the [reference](docs/reference.md#ci-check) for pinning.
 
 ## Docs
 

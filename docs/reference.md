@@ -212,6 +212,21 @@ repo/
 
 ---
 
+## CI check
+
+`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited, is missing, or no longer matches `.agents/env.json`, and the log lists the files.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `version` | See below | Release to run, such as `v0.2.0` |
+| `working-directory` | `.` | Any directory inside the repository to check |
+
+Without `version`, the action runs the release it is pinned to (`uses: agenticorghq/agent-env@vX.Y.Z`, for releases after v0.2.0), or the latest stable release when it is pinned to a branch or commit. Use the version your team uses: older releases refuse a lock that needs newer features.
+
+On other CI systems, install AgentEnv and run `agent-env apply --check` yourself. It exits `0` when clean, `1` on drift and `2` when it cannot check.
+
+---
+
 ## Shell completion
 
 Enable zero-network dynamic `<TAB>` completion for subcommands, profiles, personas, and skills:

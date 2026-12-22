@@ -1,0 +1,79 @@
+name: Packaging
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - action.yml
+      - scripts/action-check.sh
+      - Formula/**
+      - .github/workflows/packaging.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  homebrew:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install from the formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v brew >/dev/null || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap agenticorghq/agent-env "$PWD"
+          brew install agenticorghq/agent-env/agent-env
+          brew style agenticorghq/agent-env
+          brew test agenticorghq/agent-env/agent-env
+  check-action:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up a repository with the latest release
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOME="$RUNNER_TEMP" sh install.sh
+          mkdir fixture
+          cd fixture
+          git init -q
+          "$RUNNER_TEMP/.local/bin/agent-env" profile install dotnet --no-hooks
+      - name: Accept a clean repository
+        uses: ./
+        with:
+          working-directory: fixture
+      - name: Edit a managed file
+        shell: bash
+        run: echo edited >> fixture/.agents/skills/architecture-rules/SKILL.md
+      - name: Report the edit
+        id: drift
+        continue-on-error: true
+        uses: ./
+        with:
+          version: v0.2.0
+          working-directory: fixture
+      - name: Require the edit to fail the check
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.drift.outcome }}
+        run: test "$OUTCOME" = failure
+      - name: TEMP remote reference
+        continue-on-error: true
+        id: remote
+        uses: agenticorghq/agent-env@claude/project-thread-pplqxk
+        with:
+          working-directory: fixture
+      - name: TEMP show remote outcome
+        shell: bash
+        run: 'echo "remote outcome: ${{ steps.remote.outcome }}"'
