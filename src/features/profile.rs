@@ -7,12 +7,15 @@ use serde_json::{Map, Value, json};
 
 use crate::engine::catalog::{build_creation_prompt, upsert_profile};
 use crate::engine::global::global_root;
-use crate::engine::model::{Catalog, built_in_catalog, expand, parse_harness_list, validate_id};
+use crate::engine::model::{
+    Catalog, built_in_catalog, expand, parse_harness_list, unknown_name, validate_id,
+};
 use crate::engine::project::{install_project_profile, remove_project_profile};
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    complete_profiles, load_active_catalog, load_listing_catalog, load_repo_catalog, custom_label, parse_csv_list, print_apply_output, read_stdin_json,
+    ChangeArgs, complete_profiles, custom_label, load_active_catalog, load_listing_catalog,
+    load_repo_catalog, parse_csv_list, print_apply_output, read_stdin_json,
     refresh_completion_caches, require_git_root, resolve_name_with_stdin,
 };
 use crate::shell::context::ExecutionContext;
@@ -51,9 +54,8 @@ pub enum ProfileCmd {
         #[arg(long, value_name = "list")]
         harnesses: Option<String>,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Remove a declared repository profile and reconcile immediately
@@ -66,9 +68,8 @@ pub enum ProfileCmd {
         #[arg(long, default_value = ".")]
         path: String,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Create or enrich a local profile in ~/.agent-env/catalog.json (prints an agent-ready prompt without flags)
@@ -210,7 +211,9 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             let spec = catalog
                 .profiles
                 .get(&name)
-                .ok_or_else(|| ShellError::runtime(format!("Unknown profile: {name}")))?;
+                .ok_or_else(|| {
+                    unknown_name("profile", &name, catalog.profiles.keys(), "agent-env profile list")
+                })?;
             let resolved = expand(&catalog, std::slice::from_ref(&name))?;
             let source_label = if catalog.overlay.custom_profiles.contains(&name) {
                 custom_label(&catalog)
@@ -275,9 +278,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
             profile,
             path,
             harnesses,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let parsed_h = match harnesses.as_deref() {
@@ -289,7 +293,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
                 &catalog,
                 profile,
                 path,
-                *no_hooks,
+                flags,
                 parsed_h.as_deref(),
                 &mut sources,
             )?;
@@ -306,13 +310,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &ProfileArgs) -> Result<(), CliErro
         ProfileCmd::Remove {
             profile,
             path,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let out =
-                remove_project_profile(&root, &catalog, profile, path, *no_hooks, &mut sources)?;
+                remove_project_profile(&root, &catalog, profile, path, flags, &mut sources)?;
             print_apply_output(ctx, &out)?;
             Ok(())
         }

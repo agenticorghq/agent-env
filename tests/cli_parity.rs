@@ -50,7 +50,7 @@ fn cli_help_version_and_bootstrap_protocol() {
         .env("HOME", home.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("Personal agent environment manager"));
+        .stdout(predicate::str::contains("Set up coding agents the same way in every repository"));
 
     // version and -v / --version
     cargo_bin_cmd!("agent-env")

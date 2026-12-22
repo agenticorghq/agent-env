@@ -28,6 +28,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn conflicting_merge(repo: &Path) {
+    let merge = Command::new("git").args(["merge", "other"]).current_dir(repo).output().unwrap();
+    let text = String::from_utf8_lossy(&merge.stdout);
+    assert!(!merge.status.success() && text.contains("CONFLICT"), "{text}");
+}
+
 fn skill_md(name: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: Test {name}\n---\n{body}\n")
 }
@@ -68,6 +74,8 @@ impl World {
         git(&world.path("catalog"), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
         world.publish("Acme stack", "Use integer cents.");
         git(&world.path("repo"), &["init", "-q"]);
+        git(&world.path("repo"), &["config", "user.name", "T"]);
+        git(&world.path("repo"), &["config", "user.email", "t@example.test"]);
         world
     }
 
@@ -312,7 +320,7 @@ fn an_edited_copy_is_never_used_and_a_missing_one_is_restored() {
     assert!(w.fails("home-b", &["apply", "--check"]).contains("catalog.json"));
     assert!(w.fails("home-b", &["profile", "list"]).contains("delete it first"));
     let err = w.fails("home-b", &["profile", "install", "acme", "--no-hooks"]);
-    assert!(err.contains("modified outside AgentEnv"), "{err}");
+    assert!(err.contains(".agents/catalog.json (edited)"), "{err}");
 
     fs::remove_file(&file).unwrap();
     w.ok("home-b", &["apply", "--no-hooks"]);
@@ -325,7 +333,7 @@ fn a_file_that_agent_env_does_not_own_is_not_replaced() {
     fs::create_dir_all(w.path("repo/.agents")).unwrap();
     fs::write(w.path("repo/.agents/catalog.json"), "{}").unwrap();
     let err = w.fails("home-a", &["catalog", "use", SOURCE, "--source-path", "team", "--no-hooks"]);
-    assert!(err.contains("Unmanaged file"), "{err}");
+    assert!(err.contains(".agents/catalog.json (existing)"), "{err}");
     assert_eq!(fs::read_to_string(w.path("repo/.agents/catalog.json")).unwrap(), "{}");
 }
 
@@ -354,4 +362,125 @@ fn unusable_catalogs_are_explained() {
     let err = w.fails("home-a", &["catalog", "use", SOURCE, "--source-path", "team"]);
     assert!(err.contains("Unknown skill: nope") && err.contains("Shared catalog"), "{err}");
     assert!(!w.path("repo/.agents").exists());
+}
+
+#[test]
+fn rebuild_lock_combines_branches_that_use_a_shared_catalog() {
+    // The other branch only installs something, or also moves the pin.
+    for moves_pin in [false, true] {
+        let w = World::new();
+        let repo = w.path("repo");
+        w.pin();
+        w.ok("home-a", &["profile", "install", "acme", "--no-hooks"]);
+        let commit = |message: &str| {
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "-q", "-m", message]);
+        };
+        commit("base");
+        let start = git(&repo, &["branch", "--show-current"]);
+        git(&repo, &["checkout", "-q", "-b", "other"]);
+        if moves_pin {
+            let newest = w.publish("Acme stack", "Use integer cents and a currency.");
+            w.ok("home-a", &["catalog", "update", "--no-hooks"]);
+            assert_eq!(w.json(".agents/env.json")["catalog"]["revision"], newest.as_str());
+        }
+        w.ok("home-a", &["profile", "install", "rust", "--no-hooks"]);
+        commit("other");
+        git(&repo, &["checkout", "-q", &start]);
+        w.ok("home-a", &["profile", "install", "backend", "--no-hooks"]);
+        commit("ours");
+            conflicting_merge(&repo);
+
+        // A teammate finishes the merge without the catalog's own repository.
+        w.set_offline();
+        w.fails("home-b", &["apply", "--no-hooks"]);
+        w.ok("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
+        assert_eq!(w.json(".agents/env.json")["components"]["."], json!(["acme", "backend", "rust"]));
+        assert_eq!(w.json(".agents/env.json")["catalog"], w.json(".agents/catalog.json")["source"]);
+        assert_eq!(w.skill().contains("currency"), moves_pin, "{}", w.skill());
+        w.ok("home-b", &["apply", "--check"]);
+        w.ok("home-b", &["profile", "remove", "acme", "--no-hooks"]);
+        assert!(!repo.join(".agents/skills/billing-rules").exists());
+    }
+}
+
+#[test]
+fn an_edited_shared_catalog_can_be_replaced_but_not_kept() {
+    let w = World::new();
+    w.pin();
+    let file = w.path("repo/.agents/catalog.json");
+    let original = fs::read_to_string(&file).unwrap();
+    let edited = original.replace("Acme stack", "My stack");
+    assert_ne!(original, edited);
+    fs::write(&file, &edited).unwrap();
+    let text = w.ok("home-a", &["diff"]);
+    assert!(text.contains("+") && text.contains("My stack") && text.contains("Acme stack"), "{text}");
+    let text = w.fails("home-a", &["apply", "--keep", "--no-hooks"]);
+    assert!(text.contains("can only be overwritten"), "{text}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    w.ok("home-a", &["apply", "--overwrite", "--no-hooks"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+}
+
+#[test]
+fn rebuild_lock_stops_when_both_branches_moved_the_shared_catalog() {
+    let w = World::new();
+    let repo = w.path("repo");
+    w.pin();
+    let commit = |message: &str| {
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", message]);
+    };
+    commit("base");
+    let start = git(&repo, &["branch", "--show-current"]);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    w.publish("Acme stack", "Second.");
+    w.ok("home-a", &["catalog", "update", "--no-hooks"]);
+    commit("other");
+    git(&repo, &["checkout", "-q", &start]);
+    let newest = w.publish("Acme stack", "Third.");
+    w.ok("home-a", &["catalog", "update", "--no-hooks"]);
+    commit("ours");
+    conflicting_merge(&repo);
+
+    let before = fs::read_to_string(repo.join(".agents/env.json")).unwrap();
+    let text = w.fails("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
+    assert!(text.contains("shared catalog"), "{text}");
+    assert_eq!(fs::read_to_string(repo.join(".agents/env.json")).unwrap(), before);
+
+    // Choosing one side by hand is enough, also without the catalog's own repository.
+    git(&repo, &["checkout", "--ours", ".agents/env.json"]);
+    w.set_offline();
+    w.ok("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
+    assert_eq!(w.json(".agents/env.json")["catalog"]["revision"], newest.as_str());
+    assert_eq!(w.json(".agents/catalog.json")["source"]["revision"], newest.as_str());
+    w.ok("home-b", &["apply", "--check"]);
+}
+
+#[test]
+fn rebuild_lock_combines_a_skill_added_by_name_with_a_profile_that_has_it() {
+    let w = World::new();
+    let repo = w.path("repo");
+    w.pin();
+    let commit = |message: &str| {
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", message]);
+    };
+    commit("base");
+    let start = git(&repo, &["branch", "--show-current"]);
+    git(&repo, &["checkout", "-q", "-b", "other"]);
+    w.ok("home-a", &["profile", "install", "acme", "--no-hooks"]);
+    commit("other");
+    git(&repo, &["checkout", "-q", &start]);
+    w.ok("home-a", &["skill", "install", "billing-rules", "--manual", "--no-hooks"]);
+    commit("ours");
+    conflicting_merge(&repo);
+
+    w.ok("home-b", &["apply", "--rebuild-lock", "--no-hooks"]);
+    w.ok("home-b", &["apply", "--check"]);
+    assert!(w.skill().contains("disable-model-invocation: true"), "{}", w.skill());
+    // Without the declaration, the profile still provides the skill, with its own policy.
+    w.ok("home-b", &["skill", "remove", "billing-rules", "--no-hooks"]);
+    assert!(!w.skill().contains("disable-model-invocation: true"), "{}", w.skill());
+    w.ok("home-b", &["apply", "--check"]);
 }

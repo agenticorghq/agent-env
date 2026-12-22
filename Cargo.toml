@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Desired State Configuration (DSC) for Claude Code, Codex, and Google Antigravity"
+description = "Same skills, personas and instructions for every coding agent and repository"
 repository = "https://github.com/agenticorghq/agent-env"
 homepage = "https://github.com/agenticorghq/agent-env#readme"
 
@@ -29,6 +29,7 @@ tempfile = "3.20"
 sha2 = "0.10"
 hex = "0.4"
 regex = "1.11"
+strsim = "0.11"
 
 [build-dependencies]
 serde_json = { version = "1.0", features = ["preserve_order"] }

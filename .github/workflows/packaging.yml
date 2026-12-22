@@ -1,0 +1,112 @@
+name: Packaging
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - action.yml
+      - install.sh
+      - scripts/action-check.sh
+      - scripts/update-homebrew.ts
+      - Formula/**
+      - .github/workflows/packaging.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  homebrew:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install from the formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v brew >/dev/null || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          brew tap agenticorghq/agent-env "$PWD"
+          brew install agenticorghq/agent-env/agent-env
+          brew style agenticorghq/agent-env/agent-env
+          brew test agenticorghq/agent-env/agent-env
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - name: Require the formula to match its generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/agent-env.rb)"
+          sums="$(mktemp -d)"
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            curl -fsSL --retry 3 -o "$sums/agent-env-$target.sha256" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/agent-env-$target.sha256"
+          done
+          node --experimental-strip-types scripts/update-homebrew.ts "$tag" "$sums"
+          git diff --exit-code -- Formula
+  check-action:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up a repository with the latest release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # Shared runner addresses often hit the anonymous API limit.
+        run: |
+          set -euo pipefail
+          HOME="$RUNNER_TEMP" sh install.sh
+          mkdir fixture
+          cd fixture
+          git init -q
+          "$RUNNER_TEMP/.local/bin/agent-env" profile install dotnet --no-hooks
+      - name: Accept a clean repository
+        uses: ./
+        with:
+          working-directory: fixture
+      - name: Edit a managed file
+        shell: bash
+        run: echo edited >> fixture/.agents/skills/architecture-rules/SKILL.md
+      - name: Report the edit
+        id: drift
+        continue-on-error: true
+        uses: ./
+        with:
+          version: v0.2.0
+          working-directory: fixture
+      - name: Require the edit to fail the check
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.drift.outcome }}
+        run: test "$OUTCOME" = failure
+      - name: Skip plugin receipts, but never file drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          stub="$RUNNER_TEMP/stub"
+          mkdir "$stub"
+          printf '#!/bin/sh\n[ "$1" = version ] || { cat "$REPORT"; exit 1; }\n' > "$stub/release"
+          shasum -a 256 "$stub/release" > "$stub/release.sha256"
+          cat > "$stub/curl" <<'EOF'
+          #!/bin/sh
+          while [ "$1" != -o ]; do shift; done
+          case "$2" in *.sha256) cp "$STUB/release.sha256" "$2" ;; *) cp "$STUB/release" "$2" ;; esac
+          EOF
+          chmod +x "$stub/curl"
+          export STUB="$stub" REPORT="$stub/report" PATH="$stub:$PATH"
+          echo '[native receipt/config pending] project:demo missing or unverified' > "$REPORT"
+          bash scripts/action-check.sh
+          for i in $(seq 20000); do echo "[missing] .agents/skills/demo/file-$i.md"; done >> "$REPORT"
+          for _ in 1 2 3 4 5; do
+            code=0
+            bash scripts/action-check.sh > /dev/null || code=$?
+            test "$code" -eq 1
+          done

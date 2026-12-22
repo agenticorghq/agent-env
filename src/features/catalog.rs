@@ -18,7 +18,7 @@ use crate::engine::skills::SkillRequest;
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    load_active_catalog, load_listing_catalog, load_saved_repo_catalog, print_apply_output,
+    self, load_active_catalog, load_listing_catalog, load_saved_repo_catalog, print_apply_output,
     read_stdin_json, refresh_completion_caches, require_git_root,
 };
 use crate::shell::context::ExecutionContext;
@@ -42,22 +42,21 @@ pub struct PinVersionArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ChangeArgs {
+pub struct PinChangeArgs {
     /// Preview the changes without changing any file
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip post-apply Gortex tracking hook
-    #[arg(long)]
-    pub no_hooks: bool,
+    #[command(flatten)]
+    pub files: features::ChangeArgs,
 }
 
-impl ChangeArgs {
-    fn change(&self) -> CatalogChange {
-        CatalogChange {
+impl PinChangeArgs {
+    fn change(&self, root: &Path) -> Result<CatalogChange, ShellError> {
+        Ok(CatalogChange {
             dry_run: self.dry_run,
-            no_hooks: self.no_hooks,
-        }
+            flags: self.files.flags(root)?,
+        })
     }
 }
 
@@ -65,13 +64,13 @@ fn pin(
     ctx: &mut ExecutionContext,
     root: &Path,
     source: GitSource,
-    change: &ChangeArgs,
+    change: &PinChangeArgs,
     sources: &mut Sources,
 ) -> Result<(), CliError> {
     let overlay = read_catalog_overlay(&global_root()?)?;
     let base = built_in_catalog();
     let label = describe(&source);
-    let out = pin_catalog(root, &base, overlay.as_ref(), source, &change.change(), sources)?;
+    let out = pin_catalog(root, &base, overlay.as_ref(), source, &change.change(root)?, sources)?;
     print_apply_output(ctx, &out)?;
     if !change.dry_run && !ctx.quiet {
         ctx.println_out(&format!(
@@ -122,7 +121,7 @@ pub enum CatalogCmd {
         version: PinVersionArgs,
 
         #[command(flatten)]
-        change: ChangeArgs,
+        change: PinChangeArgs,
     },
 
     /// Move this repository to the newest version of its shared catalog
@@ -131,13 +130,13 @@ pub enum CatalogCmd {
         version: PinVersionArgs,
 
         #[command(flatten)]
-        change: ChangeArgs,
+        change: PinChangeArgs,
     },
 
     /// Stop using a shared catalog; installed profiles stay as they are
     Unuse {
         #[command(flatten)]
-        change: ChangeArgs,
+        change: PinChangeArgs,
     },
 
     /// Remove a custom entry from ~/.agent-env/catalog.json
@@ -222,7 +221,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &CatalogArgs) -> Result<(), CliErro
             let root = require_git_root()?;
             let catalog = load_saved_repo_catalog(&root)?;
             let out =
-                unpin_catalog(&root, &catalog, &change.change(), &mut Sources::default())?;
+                unpin_catalog(&root, &catalog, &change.change(&root)?, &mut Sources::default())?;
             print_apply_output(ctx, &out)?;
             Ok(())
         }

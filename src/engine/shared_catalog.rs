@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 
 use crate::engine::catalog::merge_catalog;
 use crate::engine::git_source::{is_revision, resolve_ref, validate_ref};
+use crate::engine::lock_recovery::merged_catalog;
 use crate::engine::model::{Catalog, GitSource, posix_join, validate_revision};
 use crate::engine::project::{
-    ApplyOutput, ApplyProjectOptions, ProjectState, apply_project_with_hooks, read_project,
+    ApplyFlags, ApplyOutput, ApplyProjectOptions, ProjectState, apply_project_with_hooks, read_project,
 };
 use crate::engine::render::{Wanted, receipt_fingerprint};
 use crate::engine::skills::{SkillRequest, resolve_source};
@@ -188,6 +189,28 @@ pub fn repo_catalog(
     activate(base, overlay, saved).map(Some)
 }
 
+/// Like `repo_catalog`, for a repository whose declarations or lock a branch merge left broken.
+pub fn rebuild_catalog(
+    root: &Path,
+    base: &Catalog,
+    overlay: Option<&Value>,
+    sources: &mut Sources,
+) -> Result<Catalog, ShellError> {
+    let (pin, copies) = merged_catalog(root)?;
+    let Some(pin) = pin else {
+        return merge_catalog(base, overlay);
+    };
+    let saved = copies
+        .iter()
+        .filter_map(|copy| serde_json::from_str::<SharedCatalog>(&snap_text(copy).ok()?).ok())
+        .find(|saved| saved.schema == 1 && saved.source == pin);
+    let saved = match saved {
+        Some(saved) => saved,
+        None => SharedCatalog::fetch(&pin, sources)?,
+    };
+    activate(base, overlay, saved)
+}
+
 /// Turn what the user typed into a pin.
 pub fn resolve_catalog_request(
     req: &SkillRequest<'_>,
@@ -234,7 +257,7 @@ pub fn newest_pin(
 
 pub struct CatalogChange {
     pub dry_run: bool,
-    pub no_hooks: bool,
+    pub flags: ApplyFlags,
 }
 
 /// Pin a catalog and refresh every scope from it, so that a profile it lacks is reported now
@@ -255,7 +278,8 @@ pub fn pin_catalog(
         shared: Some(manifest),
         update: true,
         dry_run: change.dry_run,
-        no_hooks: change.no_hooks,
+        no_hooks: change.flags.no_hooks,
+        resolution: change.flags.resolution.clone(),
         expected_inputs: Some(cur.inputs),
         ..Default::default()
     };
@@ -277,7 +301,8 @@ pub fn unpin_catalog(
     let opts = ApplyProjectOptions {
         shared: Some(manifest),
         dry_run: change.dry_run,
-        no_hooks: change.no_hooks,
+        no_hooks: change.flags.no_hooks,
+        resolution: change.flags.resolution.clone(),
         expected_inputs: Some(cur.inputs),
         ..Default::default()
     };
@@ -293,8 +318,16 @@ pub fn not_pinned() -> ShellError {
 
 fn with_help(err: ShellError, help: impl FnOnce(&str) -> Option<String>) -> ShellError {
     match err {
-        ShellError::Runtime { message, help: None } => {
-            let help = help(&message);
+        ShellError::Runtime { message, help: known } => {
+            let help = match (help(&message), known) {
+                (None, known) => known,
+                // A suggested name still helps.
+                (Some(more), Some(known)) if known.starts_with("Did you mean") => {
+                    let suggestion = known.split_inclusive('?').next().unwrap_or_default();
+                    Some(format!("{suggestion} {more}"))
+                }
+                (more, _) => more,
+            };
             ShellError::Runtime { message, help }
         }
         other => other,

@@ -18,6 +18,11 @@ static PRUNABLE_MANAGED_DIR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*(?:\.agents/(?:skills|library|agents|plugins|\.local)|\.claude/(?:skills|agents)|\.codex/agents|\.agent-env/library|\.gemini/(?:config/skills|config/plugins|antigravity-cli/skills))/.+$").unwrap()
 });
 
+/// A path strictly inside a skill's own folder.
+static INSIDE_SKILL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|/)(?:\.agents/(?:skills|library)|\.claude/skills|\.agents/\.local/skills/[^/]+)/[^/]+/.").unwrap()
+});
+
 type CleanupEntry = (u64, Box<dyn FnOnce() + Send>);
 
 static CLEANUPS: LazyLock<Mutex<Vec<CleanupEntry>>> =
@@ -187,10 +192,10 @@ pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf, ShellError> {
         cur.push(part);
         if let Some(st) = lstat(&cur)?
             && (!st.is_dir() || st.file_type().is_symlink()) {
-                return Err(ShellError::runtime(format!(
-                    "Unsafe parent: {}",
-                    cur.display()
-                )));
+                return Err(ShellError::runtime_with_help(
+                    format!("Unsafe parent: {}", cur.display()),
+                    "This is a link or a file, and AgentEnv only writes inside real directories. Move it out of the way and run the command again",
+                ));
             }
     }
     Ok(root.join(rel))
@@ -237,7 +242,40 @@ pub fn snap_text(s: &Snapshot) -> Result<String, ShellError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether a parent of this path is a regular file, so that nothing can exist at the path.
+pub fn below_file(root: &Path, rel: &str) -> Result<bool, ShellError> {
+    validate_relative(rel, false)?;
+    for (end, _) in rel.match_indices('/') {
+        let parent = &rel[..end];
+        match lstat(&root.join(parent))? {
+            Some(st) if st.is_file() => return Ok(true),
+            Some(st) if st.is_dir() => {}
+            // Links count only inside a skill, where one can stand in for a file. Any other link in
+            // a managed path is unsafe, which is for `safe_path` to report.
+            Some(st) if st.file_type().is_symlink() => return Ok(INSIDE_SKILL_RE.is_match(parent)),
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Like `snapshot`, but a folder that these operations fill or empty counts as no file: a file and a
+/// folder of the same name replace each other in a transaction.
+fn snapshot_among(root: &Path, rel: &str, ops: &[Op]) -> Result<Snapshot, ShellError> {
+    let inside = format!("{rel}/");
+    if ops.iter().any(|o| o.path.starts_with(&inside))
+        && !below_file(root, rel)?
+        && Move::is_directory(root, rel)?
+    {
+        return Ok(None);
+    }
+    snapshot(root, rel)
+}
+
 pub fn snapshot(root: &Path, rel: &str) -> Result<Snapshot, ShellError> {
+    if below_file(root, rel)? {
+        return Ok(None);
+    }
     let p = safe_path(root, rel)?;
     let Some(st) = lstat(&p)? else {
         return Ok(None);
@@ -545,8 +583,16 @@ pub fn assert_snapshots(
     root: &Path,
     observations: &BTreeMap<String, Snapshot>,
 ) -> Result<(), ShellError> {
+    assert_snapshots_among(root, observations, &[])
+}
+
+fn assert_snapshots_among(
+    root: &Path,
+    observations: &BTreeMap<String, Snapshot>,
+    ops: &[Op],
+) -> Result<(), ShellError> {
     for (p, expected) in observations {
-        if !same_snap(&snapshot(root, p)?, expected) {
+        if !same_snap(&snapshot_among(root, p, ops)?, expected) {
             return Err(ShellError::runtime(format!(
                 "Changed since observation; retry without overwriting edits: {p}"
             )));
@@ -589,6 +635,45 @@ struct PendingJournal {
     schema: u32,
     root: String,
     operations: Vec<Op>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    moves: Vec<Move>,
+}
+
+/// A directory that has to leave its place before the operations run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Move {
+    pub from: String,
+    pub to: String,
+}
+
+impl Move {
+    fn is_directory(root: &Path, rel: &str) -> Result<bool, ShellError> {
+        Ok(lstat(&safe_path(root, rel)?)?.is_some_and(|m| m.is_dir()))
+    }
+
+    fn run(&self, root: &Path) -> Result<(), ShellError> {
+        if !Self::is_directory(root, &self.from)? {
+            return Err(ShellError::runtime(format!("Concurrent edit: {}", self.from)));
+        }
+        let target = safe_path(root, &self.to)?;
+        if let Some(parent) = target.parent() {
+            mkdir_p(parent, Some(0o700))?;
+        }
+        fs::rename(safe_path(root, &self.from)?, target)?;
+        Ok(())
+    }
+
+    fn undo(&self, root: &Path) -> Result<(), ShellError> {
+        let original = safe_path(root, &self.from)?;
+        if lstat(&original)?.is_some() || !Self::is_directory(root, &self.to)? {
+            return Ok(());
+        }
+        if let Some(parent) = original.parent() {
+            mkdir_p(parent, None)?;
+        }
+        fs::rename(safe_path(root, &self.to)?, original)?;
+        Ok(())
+    }
 }
 
 pub fn transaction(
@@ -598,10 +683,21 @@ pub fn transaction(
     observations: &BTreeMap<String, Snapshot>,
     verify: impl FnOnce() -> Result<(), ShellError>,
 ) -> Result<(), ShellError> {
+    transaction_with_moves(root, state, ops, &[], observations, verify)
+}
+
+pub fn transaction_with_moves(
+    root: &Path,
+    state: &str,
+    ops: &[Op],
+    moves: &[Move],
+    observations: &BTreeMap<String, Snapshot>,
+    verify: impl FnOnce() -> Result<(), ShellError>,
+) -> Result<(), ShellError> {
     assert_snapshots(root, observations)?;
     check_pending(root, state)?;
-    for o in ops {
-        if !same_snap(&snapshot(root, &o.path)?, &o.before) {
+    for o in ops.iter().filter(|o| !moves.iter().any(|m| m.from == o.path)) {
+        if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.before) {
             return Err(ShellError::runtime(format!(
                 "Changed since planning: {}",
                 o.path
@@ -613,7 +709,7 @@ pub fn transaction(
         .filter(|o| !same_snap(&o.before, &o.after))
         .cloned()
         .collect();
-    if changes.is_empty() {
+    if changes.is_empty() && moves.is_empty() {
         return verify();
     }
     let unique_paths: BTreeSet<&str> = changes.iter().map(|o| o.path.as_str()).collect();
@@ -629,16 +725,20 @@ pub fn transaction(
             schema: 1,
             root: root.to_string_lossy().into_owned(),
             operations: changes.clone(),
+            moves: moves.to_vec(),
         },
     )?;
 
     let apply_res = (|| -> Result<(), ShellError> {
+        for m in moves {
+            m.run(root)?;
+        }
         for o in &changes {
-            if !same_snap(&snapshot(root, &o.path)?, &o.before) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.before) {
                 return Err(ShellError::runtime(format!("Concurrent edit: {}", o.path)));
             }
             replace(root, &o.path, &o.after, None)?;
-            if !same_snap(&snapshot(root, &o.path)?, &o.after) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
                 return Err(ShellError::runtime(format!(
                     "Verification failed: {}",
                     o.path
@@ -646,7 +746,7 @@ pub fn transaction(
             }
         }
         for o in &changes {
-            if !same_snap(&snapshot(root, &o.path)?, &o.after) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
                 return Err(ShellError::runtime(format!(
                     "Changed during apply: {}",
                     o.path
@@ -654,19 +754,26 @@ pub fn transaction(
             }
         }
         let mut final_expected = observations.clone();
+        final_expected.retain(|p, _| !ops.iter().any(|o| o.path == *p));
+        assert_snapshots_among(root, &final_expected, ops)?;
         for o in ops {
-            final_expected.insert(o.path.clone(), o.after.clone());
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
+                return Err(ShellError::runtime(format!("Changed during apply: {}", o.path)));
+            }
         }
-        assert_snapshots(root, &final_expected)?;
         verify()
     })();
 
     if let Err(err) = apply_res {
         let msg = err.to_string();
         return match recover(root, state) {
-            Ok(()) => Err(ShellError::runtime(format!(
-                "{msg}; file transaction rolled back"
-            ))),
+            Ok(()) => Err(ShellError::Runtime {
+                message: format!("{msg}; file transaction rolled back"),
+                help: match err {
+                    ShellError::Runtime { help, .. } => help,
+                    _ => None,
+                },
+            }),
             Err(rec) => Err(ShellError::runtime(format!(
                 "{msg}; rollback blocked: {rec}; preserve the pending journal"
             ))),
@@ -703,10 +810,20 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
             }
     }
 
+    for m in &journal.moves {
+        validate_relative(&m.from, false)?;
+        validate_relative(&m.to, false)?;
+    }
+
     let mut blocked: Vec<Op> = Vec::new();
     let mut revertible: Vec<Op> = Vec::new();
     for o in &journal.operations {
-        let actual = match snapshot(root, &o.path) {
+        // The directory never left, so nothing was written in its place.
+        if journal.moves.iter().any(|m| m.from == o.path) && Move::is_directory(root, &o.path)?
+        {
+            continue;
+        }
+        let actual = match snapshot_among(root, &o.path, &journal.operations) {
             Ok(s) => s,
             Err(_) => {
                 blocked.push(o.clone());
@@ -722,10 +839,14 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
 
     let mut reverted = 0usize;
     for o in revertible.iter().rev() {
-        if same_snap(&snapshot(root, &o.path)?, &o.after) {
+        if same_snap(&snapshot_among(root, &o.path, &journal.operations)?, &o.after) {
             replace(root, &o.path, &o.before, None)?;
             reverted += 1;
         }
+    }
+
+    for m in journal.moves.iter().rev() {
+        m.undo(root)?;
     }
 
     if !blocked.is_empty() {
@@ -741,6 +862,7 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
                 schema: 1,
                 root: root.to_string_lossy().into_owned(),
                 operations: blocked,
+                moves: journal.moves,
             },
         )?;
         let suffix = if reverted > 0 {
