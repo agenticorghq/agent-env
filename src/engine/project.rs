@@ -5,8 +5,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::conflicts::{
+    Conflict, ConflictKind, Decision, OnDisk, Resolution, SavedCopies, conflict_error, mark_kept,
+    on_disk, unchanged,
+};
 use crate::engine::git_exclude::ensure_ignored;
-use crate::engine::mcp::{McpServer, reconcile_mcp};
+use crate::engine::lock_recovery::{has_conflict_markers, recover_shared_lock};
+use crate::engine::mcp::{MCP_RECEIPT_KIND, McpServer, reconcile_mcp};
 use crate::engine::model::{
     DEFAULT_HARNESSES, Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe,
     RecipeScope, SkillLayout,
@@ -21,7 +26,8 @@ use crate::engine::plugins::{
     validate_workspace_plugins, verify_plugin_sources, workspace_pending,
 };
 use crate::engine::render::{
-    DriftEntry, Lock, compile_repo, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
+    DriftEntry, Lock, Wanted, compile_repo, drift, empty_lock, reconcile_with, seal_lock,
+    skill_places, validate_lock_value,
 };
 use crate::engine::shared_catalog::{
     SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
@@ -31,9 +37,9 @@ use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::paths::home_dir;
 use crate::shell::fs_tx::{
-    Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
+    Move, Op, Snapshot, SnapshotEntry, assert_snapshots, check_pending, file_snap, format_json_pretty,
     lstat, parse_json_file, read_json_or, safe_path, same_path, same_snap, snap_text, snapshot,
-    transaction, validate_relative, with_lock,
+    transaction_with_moves, validate_relative, with_lock,
 };
 
 pub const SHARED_PATH: &str = ".agents/env.json";
@@ -72,7 +78,17 @@ pub struct ProjectState {
     pub inputs: BTreeMap<String, Snapshot>,
 }
 
+const REBUILD_HELP: &str = "If this came from a branch merge, run `agent-env apply --rebuild-lock` to combine both branches and rebuild the lock from Git";
+
 pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
+    read_project_with(root, None)
+}
+
+/// Read the project, taking the shared declaration and lock from `shared` instead of from disk.
+fn read_project_with(
+    root: &Path,
+    shared_override: Option<(&Manifest, &Lock)>,
+) -> Result<ProjectState, ShellError> {
     check_pending(root, REPO_STATE)?;
     let mut inputs: BTreeMap<String, Snapshot> = BTreeMap::new();
 
@@ -87,23 +103,42 @@ pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
                 "Input must be a regular file: {p}"
             )));
         }
+        let is_shared = p == SHARED_PATH || p == SHARED_LOCK;
+        if is_shared && shared_override.is_some() {
+            return Ok(None);
+        }
         let text = snap_text(&Some(entry))?;
+        if is_shared && has_conflict_markers(&text) {
+            return Err(ShellError::runtime_with_help(
+                format!("Unresolved merge conflict in {p}"),
+                if p == SHARED_PATH {
+                    "Run `agent-env apply --rebuild-lock` to combine both branches. If the conflict markers are already committed, resolve them in this file by hand first"
+                } else {
+                    "Run `agent-env apply --rebuild-lock` to combine both branches and rebuild the lock from Git"
+                },
+            ));
+        }
         let label = safe_path(root, p)?.to_string_lossy().into_owned();
         let val: Value = parse_json_file(&text, &label)?;
         Ok(Some(val))
     };
 
-    let shared = match read_val(SHARED_PATH)? {
-        Some(v) => validate_manifest_value(&v, false)?,
-        None => Manifest::empty(),
+    let shared = match (read_val(SHARED_PATH)?, shared_override) {
+        (_, Some((manifest, _))) => manifest.clone(),
+        (Some(v), None) => validate_manifest_value(&v, false)?,
+        (None, None) => Manifest::empty(),
     };
     let local = match read_val(LOCAL_PATH)? {
         Some(v) => validate_manifest_value(&v, true)?,
         None => Manifest::empty(),
     };
-    let shared_lock = match read_val(SHARED_LOCK)? {
-        Some(v) => validate_lock_value(&v, false)?,
-        None => empty_lock(),
+    let shared_lock = match (read_val(SHARED_LOCK), shared_override) {
+        (_, Some((_, lock))) => lock.clone(),
+        (Ok(None), None) => empty_lock(),
+        (Ok(Some(v)), None) => {
+            validate_lock_value(&v, false).map_err(|e| with_default_help(e, REBUILD_HELP))?
+        }
+        (Err(e), None) => return Err(with_default_help(e, REBUILD_HELP)),
     };
     let local_lock = match read_val(LOCAL_LOCK)? {
         Some(v) => validate_lock_value(&v, false)?,
@@ -174,6 +209,15 @@ pub fn read_project(root: &Path) -> Result<ProjectState, ShellError> {
         has_local,
         inputs,
     })
+}
+
+fn with_default_help(err: ShellError, text: &str) -> ShellError {
+    match err {
+        ShellError::Runtime { message, help: None } => {
+            ShellError::runtime_with_help(message, text)
+        }
+        other => other,
+    }
 }
 
 /// Skills that a locked scope's profiles provide, with their policies. `None` when an older lock
@@ -620,9 +664,98 @@ pub struct ApplyProjectOptions {
     pub dry_run: bool,
     pub expected_inputs: Option<BTreeMap<String, Snapshot>>,
     pub no_hooks: bool,
+    pub resolution: Resolution,
+    /// Rebuild the shared lock from Git before applying.
+    pub rebuild_lock: bool,
     /// Catalog skills, as (path, name), whose locked content is replaced by the active catalog's.
     pub refresh_shared: Vec<(String, String)>,
     pub refresh_local: Vec<(String, String)>,
+}
+
+/// Choices that every command which changes the repository accepts.
+#[derive(Debug, Clone, Default)]
+pub struct ApplyFlags {
+    pub no_hooks: bool,
+    pub resolution: Resolution,
+}
+
+impl From<bool> for ApplyFlags {
+    fn from(no_hooks: bool) -> Self {
+        Self {
+            no_hooks,
+            ..Default::default()
+        }
+    }
+}
+
+/// The saved copy of the pinned shared catalog is one of the generated files.
+fn add_shared_catalog(
+    catalog: &Catalog,
+    shared: &Manifest,
+    wanted: &mut BTreeMap<String, Wanted>,
+) -> Result<(), ShellError> {
+    let Some(pin) = &shared.catalog else { return Ok(()) };
+    let ctx = catalog
+        .shared
+        .as_ref()
+        .filter(|ctx| ctx.saved.source == *pin)
+        .ok_or_else(|| ShellError::runtime("The shared catalog in use is not the pinned one"))?;
+    wanted.insert(SHARED_CATALOG_PATH.to_string(), ctx.saved.wanted()?);
+    Ok(())
+}
+
+/// Recorded files that were changed and that no choice covers.
+fn undecided_edits(root: &Path, locks: [&Lock; 2]) -> Result<Vec<Conflict>, ShellError> {
+    let mut found = Vec::new();
+    for (path, receipt) in locks.iter().flat_map(|l| &l.files) {
+        let is_mcp = receipt.kind == MCP_RECEIPT_KIND;
+        if !is_mcp && !receipt.is_kept() && unchanged(root, path, receipt)? == Some(false) {
+            found.push(Conflict {
+                path: path.clone(),
+                kind: ConflictKind::Edited,
+                expected: None,
+                actual: None,
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// Compare the files on disk with the saved recipe. Returns differing files, including those that an
+/// earlier `--keep` left alone.
+pub fn diff_project(
+    root: &Path,
+    catalog: &Catalog,
+    sources: &mut Sources,
+) -> Result<Vec<Conflict>, ShellError> {
+    let cur = read_project(root)?;
+    if !cur.has_shared && !cur.has_local {
+        return Err(ShellError::runtime(
+            "Repository not configured; run agent-env profile install <profile>",
+        ));
+    }
+    let sr = resolve_for_report(catalog, &cur.shared, &cur.shared_lock, false)?;
+    let lr = resolve_for_report(catalog, &cur.local, &cur.local_lock, true)?;
+    let mut found = Vec::new();
+    for (recipe, lock, local) in [(&sr, &cur.shared_lock, false), (&lr, &cur.local_lock, true)] {
+        let mut plain = lock.clone();
+        for receipt in plain.files.values_mut() {
+            receipt.kept = None;
+        }
+        let harnesses = if local { sr.harnesses.as_deref() } else { None };
+        let mut wanted = compile_repo(root, recipe, &plain, sources, local, harnesses)?;
+        if !local {
+            add_shared_catalog(catalog, &cur.shared, &mut wanted)?;
+        }
+        let result = reconcile_with(root, &wanted, &plain, false, &Resolution::default())?;
+        found.extend(result.conflicts.into_iter().map(|mut c| {
+            if lock.files.get(&c.path).is_some_and(|r| r.is_kept()) {
+                c.kind = ConflictKind::Kept;
+            }
+            c
+        }));
+    }
+    Ok(found)
 }
 
 fn refresh_catalog_skills(
@@ -650,6 +783,100 @@ fn refresh_catalog_skills(
     Ok(())
 }
 
+fn installed_recipe(lock: &Lock) -> Vec<Recipe> {
+    lock.recipe.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()
+}
+
+/// A kept file only has an effect where its skill is installed. Stop when the skill moves away, and
+/// return a note when only some of the components that shared the file get their own copy.
+fn check_kept_homes(
+    root: &Path,
+    kept: &[String],
+    before: &[Recipe],
+    after: &Recipe,
+    local: bool,
+) -> Result<Option<String>, ShellError> {
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let mut used = BTreeSet::new();
+    for scope in &after.scopes {
+        for skill in &scope.skills {
+            used.extend(skill_places(after, scope, skill, local)?);
+        }
+    }
+    let mut places: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for recipe in before {
+        for scope in &recipe.scopes {
+            let Some(new_scope) = after.scopes.iter().find(|s| s.path == scope.path) else { continue };
+            for skill in &scope.skills {
+                let Some(new) = new_scope.skills.iter().find(|s| s.name == skill.name) else { continue };
+                let old_places = skill_places(recipe, scope, skill, local)?;
+                let new_places = skill_places(after, new_scope, new, local)?;
+                for (old, new) in old_places.into_iter().zip(new_places).filter(|(o, n)| o != n) {
+                    places.entry(old).or_default().insert(new);
+                }
+            }
+        }
+    }
+    let mut leaving = Vec::new();
+    let mut shared = Vec::new();
+    let mut targets = BTreeSet::new();
+    let mut combine = BTreeSet::new();
+    for path in kept {
+        for (old, new) in &places {
+            let Some(rest) = path.strip_prefix(old.as_str()) else { continue };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
+            let mut to: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
+            if used.contains(old) {
+                // Where the user keeps a file as well, there is nothing to copy.
+                to.retain(|target| !kept.contains(target));
+                if !to.is_empty() {
+                    shared.push(format!("{path} -> {}", to.join(" and ")));
+                }
+                continue;
+            }
+            leaving.push(format!("{path} -> {}", to.join(" and ")));
+            for target in to {
+                let taken = kept.contains(&target)
+                    || matches!(on_disk(root, &target)?, OnDisk::Directory | OnDisk::Entry(Some(_)));
+                if taken || targets.contains(&target) {
+                    combine.insert(target.clone());
+                }
+                targets.insert(target);
+            }
+        }
+    }
+    if !leaving.is_empty() {
+        let mut help = format!(
+            "To keep your version, move each file to its new place and run the same command again with `--keep {}`.",
+            targets.into_iter().collect::<Vec<_>>().join(" ")
+        );
+        if !combine.is_empty() {
+            help.push_str(&format!(
+                " More than one file belongs at {}: combine them there instead of replacing one with the other.",
+                combine.into_iter().collect::<Vec<_>>().join(" and ")
+            ));
+        }
+        help.push_str(" To use AgentEnv's version instead, delete yours.");
+        return Err(ShellError::runtime_with_help(
+            format!(
+                "Nothing was changed, because files that you keep would no longer be used where their skill moves: {}",
+                leaving.join(", ")
+            ),
+            help,
+        ));
+    }
+    Ok((!shared.is_empty()).then(|| {
+        format!(
+            "NOTE: Some components now have their own copy of a skill, without the changes in the file that you keep: {}. To use your version there too, copy it and run `agent-env apply --keep <new path>`.",
+            shared.join(", ")
+        )
+    }))
+}
+
 pub struct ApplyOutput {
     pub file_lines: Vec<String>,
     pub plugin_lines: Vec<String>,
@@ -667,7 +894,32 @@ pub fn apply_project(
     if let Some(ref exp) = options.expected_inputs {
         assert_snapshots(root, exp)?;
     }
-    let current = read_project(root)?;
+    let recovered = if options.rebuild_lock {
+        Some(recover_shared_lock(root, catalog, &options.resolution)?)
+    } else {
+        None
+    };
+    let current = read_project_with(root, recovered.as_ref().map(|r| (&r.manifest, &r.lock)))?;
+    let mut resolution = options.resolution;
+    let mut recovery_summary = None;
+    let mut one_sided = false;
+    let mut arrived = BTreeSet::new();
+    let mut shared_before = installed_recipe(&current.shared_lock);
+    let local_before = installed_recipe(&current.local_lock);
+    if let Some(r) = recovered {
+        arrived = r.arrived;
+        shared_before.extend(r.recipes);
+        assert_snapshots(root, &r.inputs)?;
+        resolution = resolution.regenerating(r.regenerate);
+        recovery_summary = Some(r.summary);
+        one_sided = r.one_sided;
+    }
+    // `diff` compares with the saved recipe, so it cannot show conflicts with a new one.
+    let same_recipe = options.shared.is_none() && options.local.is_none() && !options.update;
+    let can_diff = |list: &[Conflict]| {
+        !options.rebuild_lock
+            && (same_recipe || list.iter().all(|c| c.kind == ConflictKind::Edited))
+    };
     let shared = options.shared.unwrap_or_else(|| current.shared.clone());
     let local = options.local.unwrap_or_else(|| current.local.clone());
     validate_manifest(&shared, false)?;
@@ -705,23 +957,30 @@ pub fn apply_project(
     preflight_plugins(root, &sr.plugins, &lr.plugins)?;
 
     let prefetched = verify_plugin_sources(root, &sr.plugins, &lr.plugins, sources)?;
-    let mut sw = compile_repo(root, &sr, &current.shared_lock, sources, false, None)?;
-    if let Some(pin) = &shared.catalog {
-        let ctx = catalog
-            .shared
-            .as_ref()
-            .filter(|ctx| ctx.saved.source == *pin)
-            .ok_or_else(|| ShellError::runtime("The shared catalog in use is not the pinned one"))?;
-        sw.insert(SHARED_CATALOG_PATH.to_string(), ctx.saved.wanted()?);
-    }
-    let lw = compile_repo(
-        root,
-        &lr,
-        &current.local_lock,
-        sources,
-        true,
-        sr.harnesses.as_deref(),
-    )?;
+    let mut candidates = BTreeSet::new();
+    let shared_prior = mark_kept(root, &current.shared_lock, &resolution, &mut candidates)?;
+    let local_prior = mark_kept(root, &current.local_lock, &resolution, &mut candidates)?;
+    let compiled = compile_repo(root, &sr, &shared_prior, sources, false, None).and_then(|sw| {
+        let harnesses = sr.harnesses.as_deref();
+        let lw = compile_repo(root, &lr, &local_prior, sources, true, harnesses)?;
+        Ok((sw, lw))
+    });
+    let (mut sw, lw) = match compiled {
+        Ok(both) => both,
+        Err(e) => {
+            // An edited skill has to be read again from its source, which may be out of reach.
+            let edits: Vec<Conflict> = undecided_edits(root, [&shared_prior, &local_prior])?
+                .into_iter()
+                .filter(|c| resolution.decide(&c.path) == Decision::Ask)
+                .collect();
+            return Err(if edits.is_empty() {
+                e
+            } else {
+                conflict_error(&edits, can_diff(&edits))
+            });
+        }
+    };
+    add_shared_catalog(catalog, &shared, &mut sw)?;
 
     for k in sw.keys() {
         if lw.contains_key(k) || current.local_lock.files.contains_key(k) {
@@ -738,9 +997,82 @@ pub fn apply_project(
         }
     }
 
-    let sp = reconcile(root, &sw, &current.shared_lock, false)?;
-    let lp = reconcile(root, &lw, &current.local_lock, false)?;
-    let mp = reconcile_mcp(root, &shared.mcp, shared.harnesses.as_deref(), &current.shared_lock)?;
+    let mut sp = reconcile_with(root, &sw, &shared_prior, false, &resolution)?;
+    for (_, record) in sp.records.iter_mut().filter(|(p, r)| arrived.contains(*p) && !r.is_kept()) {
+        record.owned = true;
+    }
+    let lp = reconcile_with(root, &lw, &local_prior, false, &resolution)?;
+    let mp = reconcile_mcp(
+        root,
+        &shared.mcp,
+        shared.harnesses.as_deref(),
+        &current.shared_lock,
+        &resolution,
+    )?;
+    if let (true, Some(summary)) = (one_sided, &mut recovery_summary) {
+        let unrecorded: Vec<&str> = sp
+            .records
+            .iter()
+            .filter(|(p, r)| !r.owned && !r.is_kept() && !shared_prior.files.contains_key(*p))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if !unrecorded.is_empty() {
+            let more = if unrecorded.len() > 5 { ", ..." } else { "" };
+            summary.push_str(&format!(
+                "\n{} file(s) were already here without a record in that lock, so AgentEnv treats them as yours and leaves them when you remove their profile or skill: {}{more}. To hand them over, delete them and run `agent-env apply`.",
+                unrecorded.len(),
+                unrecorded[..unrecorded.len().min(5)].join(", ")
+            ));
+        }
+    }
+    let conflicts: Vec<Conflict> = sp.conflicts.into_iter().chain(lp.conflicts).collect();
+    let kept: Vec<String> = sp.kept.into_iter().chain(lp.kept).collect();
+    let replaced: Vec<String> = sp.replaced.into_iter().chain(lp.replaced).chain(mp.replaced).collect();
+    let moved: BTreeSet<String> =
+        sp.moved_directories.into_iter().chain(lp.moved_directories).collect();
+    candidates.extend(conflicts.iter().map(|c| c.path.clone()));
+    candidates.extend(kept.iter().chain(&replaced).cloned());
+    let mut unmatched = resolution.unmatched(&candidates);
+    // A file that was put where AgentEnv is about to write may already be what it would write.
+    let arriving: BTreeSet<String> = sw
+        .keys()
+        .filter(|p| !shared_prior.files.contains_key(*p) && !sp.operations.iter().any(|o| o.path == **p))
+        .chain(lw.keys().filter(|p| {
+            !local_prior.files.contains_key(*p) && !lp.operations.iter().any(|o| o.path == **p)
+        }))
+        .cloned()
+        .collect();
+    if !unmatched.is_empty() {
+        let missing = resolution.unmatched(&arriving);
+        unmatched.retain(|p| missing.contains(p));
+    }
+    if !unmatched.is_empty() {
+        let known: Vec<String> = candidates.into_iter().take(10).collect();
+        return Err(ShellError::runtime_with_help(
+            format!("No conflicting file at: {}", unmatched.join(", ")),
+            if known.is_empty() {
+                "No file differs from what AgentEnv would write; leave out --keep and --overwrite"
+                    .to_string()
+            } else {
+                format!(
+                    "Use paths relative to the repository root. Files that differ: {}",
+                    known.join(", ")
+                )
+            },
+        ));
+    }
+    if !conflicts.is_empty() {
+        return Err(conflict_error(&conflicts, can_diff(&conflicts)));
+    }
+    let notes: Vec<String> = [
+        check_kept_homes(root, &kept, &shared_before, &sr, false)?,
+        check_kept_homes(root, &kept, &local_before, &lr, true)?,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
+    let kept_lines: Vec<String> = kept.iter().map(|p| format!("[=] {p} (kept yours)")).collect();
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(sp.operations);
     ops.extend(lp.operations);
@@ -790,7 +1122,7 @@ pub fn apply_project(
         let planned: Vec<&Op> = ops.iter().filter(|o| !same_snap(&o.before, &o.after)).collect();
         let mut pending_native = plugin_pending(root, &sr.plugins, &lr.plugins)?;
         pending_native.extend(workspace_pending(root, &sr.plugins, &lr.plugins)?);
-        let file_lines = planned
+        let mut file_lines = planned
             .iter()
             .map(|o| {
                 let tag = if o.after.is_none() {
@@ -803,6 +1135,7 @@ pub fn apply_project(
                 format!("{tag} {}", o.path)
             })
             .collect::<Vec<_>>();
+        file_lines.extend(kept_lines);
         let plugin_lines = pending_native
             .iter()
             .map(|p| format!("[plugin] {p}"))
@@ -820,7 +1153,7 @@ pub fn apply_project(
             file_lines,
             plugin_lines,
             summary,
-            warning: None,
+            warning: note,
             hook_line: None,
         });
     }
@@ -836,6 +1169,7 @@ pub fn apply_project(
     assert_snapshots(root, &observations)?;
 
     let mut file_lines = Vec::new();
+    let saved = SavedCopies::new(REPO_STATE);
     with_lock(root, REPO_STATE, || {
         assert_snapshots(root, &observations)?;
         let removals: BTreeSet<String> = ops
@@ -856,7 +1190,17 @@ pub fn apply_project(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        transaction(root, REPO_STATE, &ops, &file_inputs, || {
+        for o in ops.iter().filter(|o| replaced.contains(&o.path) && o.before.is_some()) {
+            saved.copy(root, &o.path, &o.before)?;
+        }
+        let moves: Vec<Move> = moved
+            .iter()
+            .map(|p| Move {
+                from: p.clone(),
+                to: saved.location(p),
+            })
+            .collect();
+        transaction_with_moves(root, REPO_STATE, &ops, &moves, &file_inputs, || {
             assert_workspace_payloads(root, &sr.plugins, &lr.plugins)?;
             if !drift(root, &shared_lock_obj)?.is_empty() {
                 return Err(ShellError::runtime(
@@ -885,12 +1229,20 @@ pub fn apply_project(
         apply_plugins(root, &sr.plugins, &lr.plugins, &prefetched, sources)?;
         Ok(())
     })?;
+    file_lines.extend(kept_lines);
+    if !replaced.is_empty() {
+        file_lines.push(format!("Your replaced files are saved in {}", saved.dir));
+    }
+    let applied = "Repository desired state applied. Native sessions need reload/restart; live skill discovery not tested.";
 
     Ok(ApplyOutput {
         file_lines,
         plugin_lines: Vec::new(),
-        summary: "Repository desired state applied. Native sessions need reload/restart; live skill discovery not tested.".to_string(),
-        warning: None,
+        summary: match recovery_summary {
+            Some(note) => format!("{applied}\n{note}"),
+            None => applied.to_string(),
+        },
+        warning: note,
         hook_line: None,
     })
 }
@@ -996,8 +1348,14 @@ pub fn apply_project_with_hooks(
 ) -> Result<ApplyOutput, ShellError> {
     let dry_run = options.dry_run;
     let no_hooks = options.no_hooks;
+    // Until a rebuild is applied, the declarations and lock on disk cannot be read.
+    let readable = !(dry_run && options.rebuild_lock);
     let mut out = apply_project(root, catalog, options, sources)?;
-    out.warning = shadow_warning(&shadowed_skills(root, catalog)?);
+    if readable {
+        let shadowed = shadow_warning(&shadowed_skills(root, catalog)?);
+        let warnings: Vec<String> = out.warning.take().into_iter().chain(shadowed).collect();
+        out.warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
+    }
     if dry_run || no_hooks {
         return Ok(out);
     }
@@ -1057,10 +1415,11 @@ pub fn install_project_profile(
     catalog: &Catalog,
     raw_profile: &str,
     raw_path: &str,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     harnesses: Option<&[String]>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = cur.shared.clone();
     let target = validate_component(raw_path)?;
@@ -1085,6 +1444,7 @@ pub fn install_project_profile(
             shared: Some(manifest),
             expected_inputs: Some(cur.inputs),
             no_hooks,
+            resolution,
             ..Default::default()
         },
         sources,
@@ -1097,9 +1457,10 @@ pub fn set_project_harnesses(
     harnesses: &[String],
     update: bool,
     dry_run: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     if !cur.has_shared && !cur.has_local {
         return Err(ShellError::runtime(
@@ -1122,6 +1483,7 @@ pub fn set_project_harnesses(
             update,
             dry_run,
             no_hooks,
+            resolution,
             ..Default::default()
         },
         sources,
@@ -1133,9 +1495,10 @@ pub fn remove_project_profile(
     catalog: &Catalog,
     raw_profile: &str,
     raw_path: &str,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = cur.shared.clone();
     let target = validate_component(raw_path)?;
@@ -1162,13 +1525,14 @@ pub fn remove_project_profile(
             shared: Some(manifest),
             expected_inputs: Some(cur.inputs),
             no_hooks,
+            resolution,
             ..Default::default()
         },
         sources,
     )
 }
 
-pub struct InstallExternalSkillArgs<'a> {
+pub struct InstallExternalSkillArgs<'a, F: Into<ApplyFlags> = bool> {
     pub repo: &'a str,
     pub skill: &'a str,
     pub source_path: &'a str,
@@ -1176,13 +1540,14 @@ pub struct InstallExternalSkillArgs<'a> {
     pub path: &'a str,
     pub manual: bool,
     pub local: bool,
-    pub no_hooks: bool,
+    /// `true` to skip hooks, or `ApplyFlags` to also settle conflicting files.
+    pub no_hooks: F,
 }
 
-pub fn install_external_skill(
+pub fn install_external_skill<F: Into<ApplyFlags>>(
     root: &Path,
     catalog: &Catalog,
-    args: InstallExternalSkillArgs<'_>,
+    args: InstallExternalSkillArgs<'_, F>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
     let repo = validate_source(args.repo)?;
@@ -1212,9 +1577,10 @@ pub fn declare_skill(
     catalog: &Catalog,
     declared: DeclaredSkill,
     local: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = if local {
         cur.local.clone()
@@ -1245,6 +1611,7 @@ pub fn declare_skill(
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),
         no_hooks,
+        resolution,
         ..Default::default()
     };
     if local {
@@ -1261,9 +1628,10 @@ pub fn remove_external_skill(
     name: &str,
     path: &str,
     local: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = if local {
         cur.local.clone()
@@ -1284,6 +1652,7 @@ pub fn remove_external_skill(
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),
         no_hooks,
+        resolution,
         ..Default::default()
     };
     if local {
@@ -1294,22 +1663,24 @@ pub fn remove_external_skill(
     apply_project_with_hooks(root, catalog, opts, sources)
 }
 
-pub struct InstallProjectPluginArgs<'a> {
+pub struct InstallProjectPluginArgs<'a, F: Into<ApplyFlags> = bool> {
     pub id: &'a str,
     pub source: &'a str,
     pub agent: &'a str,
     pub source_path: Option<&'a str>,
     pub revision: Option<&'a str>,
     pub local: bool,
-    pub no_hooks: bool,
+    /// `true` to skip hooks, or `ApplyFlags` to also settle conflicting files.
+    pub no_hooks: F,
 }
 
-pub fn install_project_plugin(
+pub fn install_project_plugin<F: Into<ApplyFlags>>(
     root: &Path,
     catalog: &Catalog,
-    args: InstallProjectPluginArgs<'_>,
+    args: InstallProjectPluginArgs<'_, F>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = args.no_hooks.into();
     let cur = read_project(root)?;
     let mut manifest = if args.local {
         cur.local.clone()
@@ -1350,7 +1721,8 @@ pub fn install_project_plugin(
     });
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),
-        no_hooks: args.no_hooks,
+        no_hooks,
+        resolution,
         ..Default::default()
     };
     if args.local {
@@ -1367,9 +1739,10 @@ pub fn remove_project_plugin(
     id: &str,
     agent: &str,
     local: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = if local {
         cur.local.clone()
@@ -1387,6 +1760,7 @@ pub fn remove_project_plugin(
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),
         no_hooks,
+        resolution,
         ..Default::default()
     };
     if local {
@@ -1403,10 +1777,11 @@ pub fn add_mcp_server(
     catalog: &Catalog,
     server: McpServer,
     replace: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
     server.validate()?;
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = cur.shared.clone();
     match manifest.mcp.iter_mut().find(|s| s.name == server.name) {
@@ -1427,6 +1802,7 @@ pub fn add_mcp_server(
             shared: Some(manifest),
             expected_inputs: Some(cur.inputs),
             no_hooks,
+            resolution,
             ..Default::default()
         },
         sources,
@@ -1437,9 +1813,10 @@ pub fn remove_mcp_server(
     root: &Path,
     catalog: &Catalog,
     name: &str,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
     let cur = read_project(root)?;
     let mut manifest = cur.shared.clone();
     manifest.mcp.retain(|s| s.name != name);
@@ -1455,6 +1832,7 @@ pub fn remove_mcp_server(
             shared: Some(manifest),
             expected_inputs: Some(cur.inputs),
             no_hooks,
+            resolution,
             ..Default::default()
         },
         sources,
@@ -1506,6 +1884,7 @@ pub struct ProjectInspection {
     pub live_native: Option<Vec<LivePluginEntry>>,
     pub files: Vec<FileInventoryRow>,
     pub drift: Vec<DriftEntry>,
+    pub kept: Vec<String>,
     pub native_pending: Vec<String>,
     pub shadowed_skills: Vec<ShadowedSkill>,
     pub inherited: String,
@@ -1705,6 +2084,11 @@ pub fn inspect_project(
         live_native,
         files: inventory(root, &prefixes, &managed)?,
         drift: drift_entries,
+        kept: managed
+            .iter()
+            .filter(|(_, r)| r.is_kept())
+            .map(|(p, _)| p.clone())
+            .collect(),
         native_pending,
         shadowed_skills: claude_home()
             .map(|h| shadowed_skills_in(root, &s, &h))

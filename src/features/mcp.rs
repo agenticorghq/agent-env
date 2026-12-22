@@ -8,7 +8,7 @@ use crate::engine::model::active_harness_set;
 use crate::engine::project::{add_mcp_server, read_project, remove_mcp_server};
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_repo_catalog, print_apply_output, require_git_root};
+use crate::features::{ChangeArgs, load_repo_catalog, print_apply_output, require_git_root};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::output::{ToTableRow, render_list};
@@ -63,9 +63,8 @@ pub enum McpCmd {
         #[arg(long)]
         replace: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
 
         /// Command that starts a local server, after `--`
         #[arg(last = true, value_name = "COMMAND")]
@@ -77,9 +76,8 @@ pub enum McpCmd {
         /// Server name
         name: String,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -156,7 +154,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &McpArgs) -> Result<(), CliError> {
             env_var,
             env,
             replace,
-            no_hooks,
+            change,
             command,
         } => {
             let mut words = command.iter().cloned();
@@ -178,7 +176,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &McpArgs) -> Result<(), CliError> {
                 &catalog,
                 server.clone(),
                 *replace,
-                *no_hooks,
+                change.flags(&root)?,
                 &mut sources,
             )?;
             print_apply_output(ctx, &out)?;
@@ -189,10 +187,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &McpArgs) -> Result<(), CliError> {
                 ));
             }
         }
-        McpCmd::Remove { name, no_hooks } => {
+        McpCmd::Remove { name, change } => {
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
-            let out = remove_mcp_server(&root, &catalog, name, *no_hooks, &mut sources)?;
+            let out = remove_mcp_server(&root, &catalog, name, change.flags(&root)?, &mut sources)?;
             print_apply_output(ctx, &out)?;
             // The removal itself is done, so a broken file of an unselected agent is not an error.
             let kept = files_with_server(&root, name).unwrap_or_default();

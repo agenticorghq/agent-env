@@ -5,7 +5,9 @@ use crate::engine::project::{
 };
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_repo_catalog, print_apply_output, require_git_root};
+use crate::features::{
+    ChangeArgs, load_repo_catalog, print_apply_output, require_git_root,
+};
 use crate::shell::context::ExecutionContext;
 
 #[derive(Debug, Args)]
@@ -41,9 +43,8 @@ pub enum PluginCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Remove a declared repository plugin
@@ -59,9 +60,8 @@ pub enum PluginCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -74,9 +74,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
             source_path,
             revision,
             local,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = install_project_plugin(
@@ -89,7 +90,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
                     source_path: source_path.as_deref(),
                     revision: revision.as_deref(),
                     local: *local,
-                    no_hooks: *no_hooks,
+                    no_hooks: flags,
                 },
                 &mut sources,
             )?;
@@ -100,9 +101,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
             id,
             agent,
             local,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = remove_project_plugin(
@@ -111,7 +113,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &PluginArgs) -> Result<(), CliError
                 id,
                 agent,
                 *local,
-                *no_hooks,
+                flags,
                 &mut sources,
             )?;
             print_apply_output(ctx, &out)?;

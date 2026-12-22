@@ -7,9 +7,12 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::conflicts::{
+    Conflict, ConflictKind, Decision, OnDisk, Resolution, conflict_error, on_disk, unchanged,
+};
 use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
-    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
+    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, RecipeScope, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, specialist_name, stable_key,
     validate_component, validate_id, validate_recipe_value,
 };
@@ -17,15 +20,16 @@ use crate::engine::sources::Sources;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, fingerprint, link_snap, lstat, parse_json_file,
-    safe_path, same_snap, sha256_hex, snap_bytes, snap_text, snapshot, validate_relative,
+    safe_path, same_path, same_snap, sha256_hex, snap_bytes, snap_text, snapshot, validate_relative,
 };
+use crate::shell::paths::home_dir;
 
 pub const BEGIN_MARKER: &str = "<!-- agent-env:begin -->";
 pub const END_MARKER: &str = "<!-- agent-env:end -->";
 
 static HEX64_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static SHARED_SKILL_BASE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.*?\.agents/(?:skills|library)/[^/]+)/SKILL\.md$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(.*?\.agents/(?:skills|library|\.local/skills/[^/]+)/[^/]+)/SKILL\.md$").unwrap());
 static FM_NAME_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^name:.*$").unwrap());
 
 #[derive(Debug, Clone)]
@@ -47,6 +51,15 @@ pub struct Receipt {
     /// Managed MCP servers in this file, by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<BTreeMap<String, McpEntryReceipt>>,
+    /// The user chose to keep their own version; `hash` is still AgentEnv's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<bool>,
+}
+
+impl Receipt {
+    pub fn is_kept(&self) -> bool {
+        self.kept == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,11 +78,19 @@ pub struct DriftEntry {
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReconcileResult {
     pub records: BTreeMap<String, Receipt>,
     pub operations: Vec<Op>,
     pub observations: BTreeMap<String, Snapshot>,
+    /// Files that need a decision; nothing may be applied while there are any.
+    pub conflicts: Vec<Conflict>,
+    /// Files that stay as the user has them.
+    pub kept: Vec<String>,
+    /// Files whose current content is replaced by the user's choice.
+    pub replaced: Vec<String>,
+    /// Directories that stand where a file or link belongs and must move away first.
+    pub moved_directories: Vec<String>,
 }
 
 pub fn seal_lock(
@@ -123,6 +144,12 @@ pub fn managed_path(p: &str, global: bool) -> Result<(), ShellError> {
     Ok(())
 }
 
+fn integrity_error() -> ShellError {
+    ShellError::runtime(
+        "Lock integrity mismatch (recipe or complete file inventory changed). Restore it from Git/backup; do not delete it to suppress the error.",
+    )
+}
+
 pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError> {
     let obj = raw
         .as_object()
@@ -171,7 +198,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         let r_obj = raw_r
             .as_object()
             .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?;
-        let allowed = ["hash", "owned", "kind", "bundle", "created", "entries"];
+        let allowed = ["hash", "owned", "kind", "bundle", "created", "entries", "kept"];
         if !r_obj.keys().all(|k| allowed.contains(&k.as_str())) {
             return Err(ShellError::runtime(format!("Invalid receipt: {p}")));
         }
@@ -208,6 +235,13 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 Some(b)
             }
         };
+        let kept = match r_obj.get("kept") {
+            None => None,
+            Some(v) => Some(
+                v.as_bool()
+                    .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?,
+            ),
+        };
         let entries: Option<BTreeMap<String, McpEntryReceipt>> = match r_obj.get("entries") {
             None => None,
             Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
@@ -216,7 +250,9 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         };
         // Only named entries may be managed in a shared config file, never the file itself.
         let is_mcp = kind == MCP_RECEIPT_KIND;
-        if is_mcp != is_mcp_path(p) || is_mcp != entries.as_ref().is_some_and(|e| !e.is_empty()) {
+        if (is_mcp && kept.is_some())
+            || is_mcp != is_mcp_path(p)
+            || is_mcp != entries.as_ref().is_some_and(|e| !e.is_empty()) {
             return Err(ShellError::runtime(format!("Invalid MCP server receipt: {p}")));
         }
         files.insert(
@@ -227,6 +263,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 kind: kind.to_string(),
                 bundle,
                 created,
+                kept,
                 entries,
             },
         );
@@ -237,17 +274,13 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
             .get("integrity")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                ShellError::runtime(
-                    "Lock integrity mismatch (recipe or complete file inventory changed). Restore it from Git/backup; do not delete it to suppress the error.",
-                )
+                integrity_error()
             })?;
         let mut without_integrity = obj.clone();
         without_integrity.remove("integrity");
         let computed = stable_key(&Value::Object(without_integrity))?;
         if recorded != computed {
-            return Err(ShellError::runtime(
-                "Lock integrity mismatch (recipe or complete file inventory changed). Restore it from Git/backup; do not delete it to suppress the error.",
-            ));
+            return Err(integrity_error());
         }
         Some(recorded.to_string())
     } else {
@@ -271,18 +304,21 @@ fn block_text(text: &str) -> String {
     format!("{BEGIN_MARKER}\n{}\n{END_MARKER}", text.trim_end())
 }
 
-struct BlockRange<'a> {
-    start: usize,
-    stop: usize,
-    raw: &'a str,
+pub struct BlockRange<'a> {
+    pub start: usize,
+    pub stop: usize,
+    pub raw: &'a str,
 }
 
-fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
+pub fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
     let starts = s.matches(BEGIN_MARKER).count();
     let ends = s.matches(END_MARKER).count();
     if starts != ends || starts > 1 {
-        return Err(ShellError::runtime(
+        return Err(ShellError::runtime_with_help(
             "Malformed or duplicate AgentEnv instruction block",
+            format!(
+                "Leave exactly one block, from `{BEGIN_MARKER}` to `{END_MARKER}`, or delete every marker line and apply again to write a new block"
+            ),
         ));
     }
     if starts == 0 {
@@ -300,24 +336,42 @@ fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
     }))
 }
 
-pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
-    let snap = snapshot(root, p)?;
-    if r.kind == MCP_RECEIPT_KIND {
-        return mcp_receipt_actual(p, &snap, r);
+/// Name the instruction file that a block error is about.
+pub fn in_file(err: ShellError, path: &str) -> ShellError {
+    match err {
+        ShellError::Runtime { message, help } => ShellError::Runtime {
+            message: format!("{message}: {path}"),
+            help,
+        },
+        other => other,
     }
-    let Some(entry) = snap else {
-        return Ok(None);
-    };
-    if r.kind == "block" {
-        if !matches!(entry, SnapshotEntry::File { .. }) {
-            return Err(ShellError::runtime(format!(
-                "Instruction file is not regular: {p}"
-            )));
+}
+
+/// A managed path as messages show it: relative to the repository, or to `~` for the home directory.
+fn shown_path(root: &Path, path: &str) -> String {
+    let is_home = home_dir().is_ok_and(|home| same_path(&home, root));
+    if is_home { format!("~/{path}") } else { path.to_string() }
+}
+
+/// The hash that a receipt of this kind would record for the given content.
+pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, ShellError> {
+    match content {
+        Some(SnapshotEntry::File { .. }) if r.kind == "block" => {
+            Ok(block_range(&snap_text(content)?)?.map(|b| sha256_hex(b.raw.as_bytes())))
         }
-        let text = snap_text(&Some(entry))?;
-        return Ok(block_range(&text)?.map(|b| sha256_hex(b.raw.as_bytes())));
+        Some(_) if r.kind == "block" => {
+            Err(ShellError::runtime("Instruction file is not regular"))
+        }
+        _ => Ok(receipt_fingerprint(content)),
     }
-    Ok(receipt_fingerprint(&Some(entry)))
+}
+
+pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
+    let content = snapshot(root, p)?;
+    if r.kind == MCP_RECEIPT_KIND {
+        return mcp_receipt_actual(p, &content, r);
+    }
+    receipt_hash(&content, r).map_err(|e| in_file(e, &shown_path(root, p)))
 }
 
 fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -329,6 +383,13 @@ fn shared_skill_bases<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Strin
             }
     }
     set.into_iter().collect()
+}
+
+fn unmanageable(path: &str, reason: &ShellError) -> ShellError {
+    ShellError::runtime_with_help(
+        format!("Cannot manage a file inside a skill: {path} ({reason})"),
+        "Move it out of the skill's folder and run the command again",
+    )
 }
 
 fn extra_skill_paths(
@@ -348,7 +409,10 @@ fn extra_skill_paths(
                 "Unsafe shared skill directory: {base}"
             )));
         }
-        walk_extras(root, base, &known, &mut extras)?;
+        // Notes in a local-only skill are the user's, and Git ignores them.
+        if !base.starts_with(".agents/.local/") {
+            walk_extras(root, base, &known, &mut extras)?;
+        }
     }
     Ok(extras)
 }
@@ -367,7 +431,7 @@ fn walk_extras(
     names.sort();
     for name in names {
         let p = format!("{rel_dir}/{name}");
-        let stat = lstat(&safe_path(root, &p)?)?
+        let stat = lstat(&safe_path(root, &p).map_err(|e| unmanageable(&p, &e))?)?
             .ok_or_else(|| ShellError::runtime(format!("File disappeared during inspection: {p}")))?;
         if stat.is_dir() && !stat.file_type().is_symlink() {
             walk_extras(root, &p, known, extras)?;
@@ -381,17 +445,15 @@ fn walk_extras(
 pub fn drift(root: &Path, lock: &Lock) -> Result<Vec<DriftEntry>, ShellError> {
     let mut changes = Vec::new();
     for (p, r) in &lock.files {
-        let actual = receipt_actual(root, p, r)?;
-        if actual.as_deref() != Some(r.hash.as_str()) {
-            changes.push(DriftEntry {
-                path: p.clone(),
-                status: if actual.is_none() {
-                    "missing".to_string()
-                } else {
-                    "modified".to_string()
-                },
-            });
-        }
+        let status = match unchanged(root, p, r)? {
+            None => "missing",
+            Some(false) if !r.is_kept() => "modified",
+            Some(_) => continue,
+        };
+        changes.push(DriftEntry {
+            path: p.clone(),
+            status: status.to_string(),
+        });
     }
     let keys: Vec<&str> = lock.files.keys().map(|s| s.as_str()).collect();
     let bases = shared_skill_bases(keys.iter().copied());
@@ -477,29 +539,32 @@ fn compile_bundle(
         .iter()
         .filter(|(_, r)| r.bundle.as_deref() == Some(group.as_str()))
         .collect();
+    // Without its main file, what is left of a bundle is not the whole of it.
+    let main_file = match spec {
+        BundleSpec::Skill(_) => "/SKILL.md",
+        BundleSpec::Plugin(_) => "/plugin.json",
+    };
 
-    for (p, r) in &old {
-        let actual = receipt_actual(root, p, r)?;
-        if let Some(act) = actual
-            && act != r.hash {
-                return Err(ShellError::runtime(format!(
-                    "Managed resource modified outside AgentEnv: {p}"
-                )));
-            }
-    }
-
-    if prior.schema == 2 && !old.is_empty() {
+    if prior.schema == 2 && old.iter().any(|(p, _)| p.ends_with(main_file)) {
         let mut all_match = true;
         for (p, r) in &old {
-            if receipt_actual(root, p, r)?.as_deref() != Some(r.hash.as_str()) {
+            if !r.is_kept() && unchanged(root, p, r)? != Some(true) {
                 all_match = false;
                 break;
             }
         }
         if all_match {
-            for (p, _) in old {
-                let snap = snapshot(root, p)?
-                    .ok_or_else(|| ShellError::runtime(format!("Missing cached bundle file: {p}")))?;
+            for (p, r) in old {
+                let snap = match on_disk(root, p)? {
+                    OnDisk::Entry(Some(entry)) => entry,
+                    // Reconciliation leaves a kept path alone, so its content is not used.
+                    _ if r.is_kept() => file_snap(b"", 0o644).unwrap(),
+                    _ => {
+                        return Err(ShellError::runtime(format!(
+                            "Missing cached bundle file: {p}"
+                        )));
+                    }
+                };
                 add_wanted(
                     wanted,
                     p.clone(),
@@ -558,6 +623,19 @@ fn compile_bundle(
     Ok(())
 }
 
+fn machine_conflict(path: &str, is_block: bool) -> ShellError {
+    if is_block {
+        return ShellError::runtime_with_help(
+            format!("AgentEnv's block was changed in ~/{path}"),
+            format!("Move your own text out of the block, delete the block from `{BEGIN_MARKER}` to `{END_MARKER}`, and run the command again; AgentEnv then writes it anew and leaves the rest of the file alone"),
+        );
+    }
+    ShellError::runtime_with_help(
+        format!("File in your home directory differs from what AgentEnv would write: ~/{path}"),
+        "Move your version somewhere else and run the command again; AgentEnv then writes its own",
+    )
+}
+
 fn global_library_base(name: &str) -> String {
     format!(".agent-env/library/skills/{name}")
 }
@@ -568,6 +646,12 @@ pub fn compile_global(
     prior: &Lock,
     sources: &mut Sources,
 ) -> Result<BTreeMap<String, Wanted>, ShellError> {
+    // Report edits before downloading anything.
+    for (p, r) in &prior.files {
+        if unchanged(root, p, r)? == Some(false) {
+            return Err(machine_conflict(p, r.kind == "block"));
+        }
+    }
     let mut wanted = BTreeMap::new();
     let harnesses = active_harness_set(g.harnesses.as_deref());
     if !g.architecture.is_empty() {
@@ -736,7 +820,11 @@ pub fn compile_repo(
         for agent in &scope.agents {
             let n = specialist_name(&scope.path, &agent.name)?;
             names.push(n.clone());
-            let desc = format!("{} Component: {}.", agent.description, scope.path);
+            let desc = if scope.path == "." {
+                agent.description.clone()
+            } else {
+                format!("{} Component: {}.", agent.description, scope.path)
+            };
             let mut refs = Vec::new();
             for dep_name in &agent.skills {
                 let spec = scope
@@ -762,7 +850,12 @@ pub fn compile_repo(
             let mut body_lines = vec![
                 format!(
                     "You are the {} specialist for {}. Own the work this role describes and verify it.",
-                    agent.name, scope.path
+                    agent.name,
+                    if scope.path == "." {
+                        "the whole repository"
+                    } else {
+                        scope.path.as_str()
+                    }
                 ),
                 start_line,
                 arch_guidance.to_string(),
@@ -961,6 +1054,30 @@ fn rewrite_frontmatter_name(raw: &str, new_name: &str) -> Result<String, ShellEr
     Ok(format!("---\n{updated_header}\n---\n{}", fm.body))
 }
 
+/// Where a skill is installed: its own folder first, then the links to it.
+pub fn skill_places(
+    r: &Recipe,
+    scope: &RecipeScope,
+    skill: &Skill,
+    local: bool,
+) -> Result<Vec<String>, ShellError> {
+    let home = r.skill_home(scope, skill);
+    if !local {
+        let link = posix_join(home, &format!(".claude/skills/{}", skill.name));
+        return Ok(vec![r.skill_base(scope, skill)?, link]);
+    }
+    let name = local_skill_name(&skill.name)?;
+    Ok(vec![
+        local_skill_base(home, &name),
+        posix_join(home, &format!(".agents/skills/{name}")),
+        posix_join(home, &format!(".claude/skills/{name}")),
+    ])
+}
+
+fn local_skill_base(home: &str, local_name: &str) -> String {
+    format!(".agents/.local/skills/{}/{local_name}", &sha256_hex(home.as_bytes())[..12])
+}
+
 fn localize(
     wanted: &BTreeMap<String, Wanted>,
     r: &Recipe,
@@ -985,8 +1102,7 @@ fn localize(
             let from = r.skill_base(scope, spec)?;
             let home = r.skill_home(scope, spec);
             let local_name = local_skill_name(&spec.name)?;
-            let scope_hash = sha256_hex(home.as_bytes());
-            let to = format!(".agents/.local/skills/{}/{}", &scope_hash[..12], local_name);
+            let to = local_skill_base(home, &local_name);
             let from_prefix = format!("{from}/");
             let skill_md_path = format!("{from}/SKILL.md");
 
@@ -1070,15 +1186,79 @@ fn strip_block_cleanly(original: &str, start: usize, stop: usize) -> String {
     format!("{before}{after}")
 }
 
+/// Reconcile without any choice about conflicting files: the first one is an error.
 pub fn reconcile(
     root: &Path,
     desired: &BTreeMap<String, Wanted>,
     old: &Lock,
     global: bool,
 ) -> Result<ReconcileResult, ShellError> {
-    let mut records = BTreeMap::new();
-    let mut operations = Vec::new();
-    let mut observations = BTreeMap::new();
+    let result = reconcile_with(root, desired, old, global, &Resolution::default())?;
+    match result.conflicts.first() {
+        None => Ok(result),
+        Some(c) if global => Err(machine_conflict(&c.path, desired.get(&c.path).is_some_and(|w| w.block))),
+        Some(_) => Err(conflict_error(&result.conflicts, true)),
+    }
+}
+
+/// The content AgentEnv compares and records for a path: the marked block or the whole entry.
+fn expected_hash(w: &Wanted) -> Result<String, ShellError> {
+    let snap = Some(w.value.clone());
+    if w.block {
+        return Ok(sha256_hex(snap_text(&snap)?.as_bytes()));
+    }
+    Ok(receipt_fingerprint(&snap).expect("a wanted entry has content"))
+}
+
+fn wanted_kind(w: &Wanted) -> &'static str {
+    match &w.value {
+        _ if w.block => "block",
+        SnapshotEntry::File { .. } => "file",
+        SnapshotEntry::Link { .. } => "link",
+    }
+}
+
+fn kept_receipt(
+    wanted: Option<&Wanted>,
+    previous: Option<&Receipt>,
+) -> Result<Option<Receipt>, ShellError> {
+    let mut receipt = match (wanted, previous) {
+        // A reused bundle carries what is on disk, not AgentEnv's version, so keep the old hash.
+        (Some(w), Some(prev)) if w.bundle.is_some() && w.bundle == prev.bundle => prev.clone(),
+        (Some(w), prev) => Receipt {
+            hash: expected_hash(w)?,
+            owned: prev.is_some_and(|r| r.owned),
+            kind: wanted_kind(w).to_string(),
+            bundle: w.bundle.clone(),
+            created: prev.and_then(|r| r.created),
+            kept: None,
+            entries: None,
+        },
+        // No longer part of its bundle, which must not look cached because of this one file.
+        (None, Some(prev)) => Receipt { bundle: None, ..prev.clone() },
+        (None, None) => return Ok(None),
+    };
+    receipt.kept = Some(true);
+    Ok(Some(receipt))
+}
+
+/// Compare what should be on disk with what is. Files that differ are settled by `resolution` or
+/// returned as conflicts. `old` must have passed through `mark_kept` for `resolution` to apply to
+/// files that were kept earlier.
+pub fn reconcile_with(
+    root: &Path,
+    desired: &BTreeMap<String, Wanted>,
+    old: &Lock,
+    global: bool,
+    resolution: &Resolution,
+) -> Result<ReconcileResult, ShellError> {
+    let mut out = ReconcileResult::default();
+    let desired_bases = shared_skill_bases(desired.keys().map(|s| s.as_str()));
+    let in_desired_skill = |p: &str| {
+        desired_bases
+            .iter()
+            .any(|b| p.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    };
 
     let mut all_paths = BTreeSet::new();
     for k in desired.keys() {
@@ -1091,56 +1271,138 @@ pub fn reconcile(
         }
     }
 
+    // Everything recorded inside a directory that the user keeps is kept with it.
+    let mut kept_directories: Vec<String> = Vec::new();
     for p in all_paths {
         managed_path(&p, global)?;
-        let before = snapshot(root, &p)?;
         let wanted = desired.get(&p);
         let previous = old.files.get(&p);
-        observations.insert(p.clone(), before.clone());
+        let (mut before, is_directory) = match on_disk(root, &p)? {
+            OnDisk::Entry(entry) => {
+                out.observations.insert(p.clone(), entry.clone());
+                (entry, false)
+            }
+            // The new version has a folder here too. The old file is gone, and what is inside is
+            // settled file by file.
+            OnDisk::Directory if wanted.is_none() && folder_member(desired, &p).is_some() => continue,
+            OnDisk::Directory => (None, true),
+        };
 
-        if let Some(prev) = previous {
-            let observed = receipt_actual(root, &p, prev)?;
-            if let Some(obs) = observed
-                && obs != prev.hash {
-                    return Err(ShellError::runtime(format!(
-                        "Managed resource modified outside AgentEnv: {p}"
-                    )));
+        let keep = |out: &mut ReconcileResult| -> Result<(), ShellError> {
+            if (wanted.is_some() || in_desired_skill(&p))
+                && let Some(receipt) = kept_receipt(wanted, previous)? {
+                    out.records.insert(p.clone(), receipt);
                 }
+            out.kept.push(p.clone());
+            Ok(())
+        };
+        let inside_kept = kept_directories.iter().any(|d| p.starts_with(d.as_str()));
+        if (previous.is_some_and(Receipt::is_kept) || inside_kept) && (before.is_some() || is_directory) {
+            if is_directory {
+                kept_directories.push(format!("{p}/"));
+            }
+            keep(&mut out)?;
+            continue;
         }
 
         let is_block = wanted.is_some_and(|w| w.block)
             || previous.is_some_and(|prev| prev.kind == "block");
-        if is_block {
-            if let Some(ref b) = before
-                && !matches!(b, SnapshotEntry::File { .. }) {
-                    return Err(ShellError::runtime(format!(
-                        "Instruction collision (symlink or non-file): {p}"
-                    )));
-                }
-            let original = if before.is_some() {
-                snap_text(&before)?
-            } else {
-                String::new()
-            };
-            let existing_block = block_range(&original)?;
-            let next = match wanted {
-                Some(w) => Some(snap_text(&Some(w.value.clone()))?),
-                None => None,
-            };
-            if let Some(ref b) = existing_block {
-                if previous.is_none() && next.as_deref() != Some(b.raw) {
-                    return Err(ShellError::runtime(format!(
-                        "Unmanaged AgentEnv instruction block: {p}"
-                    )));
-                }
-                if let Some(prev) = previous
-                    && !prev.owned && next.is_some() && next.as_deref() != Some(b.raw) {
-                        return Err(ShellError::runtime(format!(
-                            "Unowned instruction block conflict: {p}"
-                        )));
-                    }
-            }
+        let replaces_link = is_block && matches!(before, Some(SnapshotEntry::Link { .. }));
+        let merged_text = resolution.merged_text(&p);
+        let original = if let Some(text) = merged_text {
+            text.to_string()
+        } else if is_block && before.is_some() && !replaces_link {
+            snap_text(&before)?
+        } else {
+            String::new()
+        };
+        let existing_block = block_range(&original)
+            .map_err(|e| in_file(e, &shown_path(root, &p)))?;
+        let next = match wanted {
+            Some(w) if is_block => Some(snap_text(&Some(w.value.clone()))?),
+            _ => None,
+        };
+        let wanted_snap = wanted.map(|w| w.value.clone());
+        let identical = if is_block {
+            existing_block.as_ref().map(|b| b.raw) == next.as_deref()
+        } else {
+            receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap)
+        } && !is_directory
+            && !replaces_link;
 
+        let edited = match previous {
+            Some(_) if merged_text.is_some() => true,
+            Some(prev) => unchanged(root, &p, prev)? == Some(false),
+            None => false,
+        };
+        let occupied = is_directory
+            || if is_block {
+                replaces_link || existing_block.is_some()
+            } else {
+                before.is_some()
+            };
+        let owned_before = previous.is_some_and(|prev| prev.owned);
+        // A folder that holds nothing but files being retired goes away with them.
+        let makes_way = is_directory && wanted.is_some() && only_retired_files(root, &p, desired, old)?;
+        // Where the new version has a folder, a file cannot stay unless the user keeps it.
+        let blocks_folder = before.is_some() && folder_member(desired, &p).is_some();
+        let kind = if identical || makes_way {
+            None
+        } else if edited {
+            Some(ConflictKind::Edited)
+        } else if (wanted.is_some() || blocks_folder) && occupied && !owned_before {
+            Some(ConflictKind::Existing)
+        } else {
+            None
+        };
+        let mut replacing = false;
+        if let Some(kind) = kind {
+            match resolution.decide(&p) {
+                Decision::Ask => {
+                    out.conflicts.push(Conflict {
+                        path: p.clone(),
+                        kind,
+                        expected: wanted_snap,
+                        actual: match &existing_block {
+                            Some(b) => file_snap(b.raw.as_bytes(), 0o644),
+                            None => before,
+                        },
+                    });
+                    continue;
+                }
+                Decision::Keep => {
+                    if is_directory {
+                        kept_directories.push(format!("{p}/"));
+                    }
+                    keep(&mut out)?;
+                    continue;
+                }
+                // Retiring a path never touches content that was not AgentEnv's to begin with.
+                Decision::Overwrite if wanted.is_some() || owned_before || blocks_folder => {
+                    let inside = format!("{p}/");
+                    if is_directory
+                        && let Some(kept) =
+                            old.files.iter().find(|(f, r)| f.starts_with(&inside) && r.is_kept())
+                    {
+                        return Err(ShellError::runtime_with_help(
+                            format!("A file has to replace the folder {p}, but you kept {}", kept.0),
+                            format!("Add `--overwrite {p}` to replace the whole folder (AgentEnv saves a copy first), or `--keep {p}` to keep it"),
+                        ));
+                    }
+                    replacing = true;
+                    out.replaced.push(p.clone());
+                    if is_directory {
+                        out.moved_directories.push(p.clone());
+                    }
+                }
+                Decision::Overwrite => {}
+            }
+        }
+
+        if is_block {
+            if wanted.is_none() && !owned_before {
+                continue;
+            }
             let mut result_text = original.clone();
             if let Some(ref next_str) = next {
                 result_text = if let Some(ref b) = existing_block {
@@ -1154,21 +1416,29 @@ pub fn reconcile(
                     let nl2 = if !original.is_empty() { "\n" } else { "" };
                     format!("{original}{nl1}{nl2}{next_str}\n")
                 };
-                records.insert(
+                out.records.insert(
                     p.clone(),
                     Receipt {
                         kind: "block".to_string(),
                         hash: sha256_hex(next_str.as_bytes()),
-                        owned: previous.is_some_and(|prev| prev.owned) || existing_block.is_none(),
+                        owned: owned_before || existing_block.is_none() || replacing,
                         bundle: None,
-                        created: Some(previous.is_some_and(|prev| prev.created == Some(true)) || before.is_none()),
+                        created: Some(
+                            previous.is_some_and(|prev| prev.created == Some(true))
+                                || before.is_none()
+                                || replaces_link,
+                        ),
+                        kept: None,
                         entries: None,
                     },
                 );
-            } else if previous.is_some_and(|prev| prev.owned)
-                && let Some(ref b) = existing_block {
-                    result_text = strip_block_cleanly(&original, b.start, b.stop);
-                }
+            } else if let Some(ref b) = existing_block {
+                result_text = strip_block_cleanly(&original, b.start, b.stop);
+            } else if replaces_link {
+                // The recorded block is gone along with the file that held it.
+                out.replaced.retain(|r| r != &p);
+                continue;
+            }
 
             let after = if next.is_none()
                 && previous.is_some_and(|prev| prev.created == Some(true))
@@ -1183,7 +1453,7 @@ pub fn reconcile(
                 file_snap(result_text.as_bytes(), mode)
             };
             if (before.is_some() || next.is_some()) && !same_snap(&before, &after) {
-                operations.push(Op {
+                out.operations.push(Op {
                     path: p,
                     before,
                     after,
@@ -1193,40 +1463,29 @@ pub fn reconcile(
         }
 
         if let Some(w) = wanted {
-            let wanted_snap = Some(w.value.clone());
-            let identical = receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap);
-            if before.is_some() && !previous.is_some_and(|prev| prev.owned) && !identical {
-                return Err(ShellError::runtime(format!(
-                    "Unmanaged file/link collision: {p}"
-                )));
-            }
-            let owned = previous.is_some_and(|prev| prev.owned) || before.is_none();
-            let kind = match &w.value {
-                SnapshotEntry::File { .. } => "file",
-                SnapshotEntry::Link { .. } => "link",
-            };
-            records.insert(
+            out.records.insert(
                 p.clone(),
                 Receipt {
-                    hash: receipt_fingerprint(&wanted_snap).unwrap(),
-                    kind: kind.to_string(),
-                    owned,
+                    hash: expected_hash(w)?,
+                    kind: wanted_kind(w).to_string(),
+                    owned: owned_before || before.is_none() || replacing,
                     bundle: w.bundle.clone(),
                     created: None,
+                    kept: None,
                     entries: None,
                 },
             );
             if !identical {
-                operations.push(Op {
+                out.operations.push(Op {
                     path: p,
-                    before,
+                    before: before.take(),
                     after: wanted_snap,
                 });
             }
-        } else if previous.is_some_and(|prev| prev.owned) && before.is_some() {
-            operations.push(Op {
+        } else if (owned_before || replacing) && before.is_some() {
+            out.operations.push(Op {
                 path: p,
-                before,
+                before: before.take(),
                 after: None,
             });
         }
@@ -1238,14 +1497,17 @@ pub fn reconcile(
         .map(|s| s.as_str())
         .collect();
     let known: Vec<&str> = known_set.iter().copied().collect();
-    let mut permitted: Vec<&str> = desired.keys().map(|s| s.as_str()).collect();
-    for o in &operations {
-        if o.after.is_none() {
-            permitted.push(o.path.as_str());
-        }
-    }
+    let mut settled: BTreeSet<&str> = desired.keys().map(|s| s.as_str()).collect();
+    settled.extend(out.records.keys().map(|s| s.as_str()));
+    settled.extend(out.conflicts.iter().map(|c| c.path.as_str()));
+    settled.extend(
+        out.operations
+            .iter()
+            .filter(|o| o.after.is_none())
+            .map(|o| o.path.as_str()),
+    );
+    let permitted: Vec<&str> = settled.into_iter().collect();
     let known_bases = shared_skill_bases(known.iter().copied());
-    let desired_bases = shared_skill_bases(desired.keys().map(|s| s.as_str()));
     let mut extras = BTreeSet::new();
     for e in extra_skill_paths(root, &known, &known_bases)? {
         extras.insert(e);
@@ -1253,19 +1515,119 @@ pub fn reconcile(
     for e in extra_skill_paths(root, &permitted, &desired_bases)? {
         extras.insert(e);
     }
-    if !extras.is_empty() {
-        let sample: Vec<String> = extras.into_iter().take(5).collect();
-        return Err(ShellError::runtime(format!(
-            "Unmanaged files in shared skill; move them outside the package before applying: {}",
-            sample.join(", ")
-        )));
+    let moving: Vec<String> = out.moved_directories.iter().map(|d| format!("{d}/")).collect();
+    for p in extras.into_iter().filter(|p| !moving.iter().any(|d| p.starts_with(d))) {
+        let actual = managed_path(&p, global)
+            .and_then(|()| snapshot(root, &p))
+            .map_err(|e| unmanageable(&p, &e))?;
+        match resolution.decide(&p) {
+            Decision::Ask => {
+                out.conflicts.push(Conflict {
+                    path: p,
+                    kind: ConflictKind::Extra,
+                    expected: None,
+                    actual,
+                });
+                continue;
+            }
+            Decision::Keep => {
+                if in_desired_skill(&p) {
+                    out.records.insert(
+                        p.clone(),
+                        Receipt {
+                            // AgentEnv has no version of this file; no content matches this.
+                            hash: sha256_hex(b""),
+                            owned: false,
+                            kind: match actual {
+                                Some(SnapshotEntry::Link { .. }) => "link",
+                                _ => "file",
+                            }
+                            .to_string(),
+                            bundle: None,
+                            created: None,
+                            kept: Some(true),
+                            entries: None,
+                        },
+                    );
+                }
+                out.kept.push(p.clone());
+            }
+            Decision::Overwrite => {
+                out.replaced.push(p.clone());
+                out.operations.push(Op {
+                    path: p.clone(),
+                    before: actual.clone(),
+                    after: None,
+                });
+            }
+        }
+        out.observations.insert(p, actual);
     }
 
-    Ok(ReconcileResult {
-        records,
-        operations,
-        observations,
-    })
+    // What lies inside a directory that moves away goes with it.
+    let stays = |p: &str| !moving.iter().any(|d| p.starts_with(d.as_str()));
+    out.operations.retain(|o| stays(&o.path));
+    out.observations.retain(|p, _| stays(p));
+    out.conflicts.retain(|c| stays(&c.path));
+    out.replaced.retain(|p| stays(p));
+    out.moved_directories.retain(|p| stays(p));
+    // A kept file where the new version has a folder keeps that folder's files out. Its record joins
+    // their bundle, so that handing the file back fetches them.
+    for p in &out.kept {
+        let (Some(member), Some(receipt)) = (folder_member(desired, p), out.records.get_mut(p)) else {
+            continue;
+        };
+        if !matches!(on_disk(root, p)?, OnDisk::Entry(Some(_))) {
+            continue;
+        }
+        receipt.hash = sha256_hex(b"");
+        receipt.bundle = member.bundle.clone();
+        let inside = format!("{p}/");
+        out.operations.retain(|o| !o.path.starts_with(&inside));
+        out.records.retain(|r, _| !r.starts_with(&inside));
+    }
+    // Removals come first, so that a folder can give way to a file of the same name.
+    out.operations.sort_by_key(|o| o.after.is_some());
+    Ok(out)
+}
+
+/// A wanted file below `path`, which makes `path` a folder in the new version.
+fn folder_member<'a>(desired: &'a BTreeMap<String, Wanted>, path: &str) -> Option<&'a Wanted> {
+    let inside = format!("{path}/");
+    let (first, wanted) = desired.range(inside.clone()..).next()?;
+    first.starts_with(&inside).then_some(wanted)
+}
+
+/// Whether a folder has no empty folder in it, which removing its files would leave behind.
+fn has_no_empty_folder(root: &Path, dir: &str) -> Result<bool, ShellError> {
+    let mut is_empty = true;
+    for entry in fs::read_dir(safe_path(root, dir)?)? {
+        let entry = entry?;
+        is_empty = false;
+        let inner = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() && !has_no_empty_folder(root, &inner)? {
+            return Ok(false);
+        }
+    }
+    Ok(!is_empty)
+}
+
+fn only_retired_files(
+    root: &Path,
+    dir: &str,
+    desired: &BTreeMap<String, Wanted>,
+    old: &Lock,
+) -> Result<bool, ShellError> {
+    let inside = format!("{dir}/");
+    let mut retired = Vec::new();
+    for (p, r) in old.files.iter().filter(|(p, _)| p.starts_with(&inside)) {
+        if r.owned && !r.is_kept() && !desired.contains_key(p) && unchanged(root, p, r)? == Some(true) {
+            retired.push(p.as_str());
+        }
+    }
+    let mut others = Vec::new();
+    walk_extras(root, dir, &retired.iter().copied().collect(), &mut others)?;
+    Ok(!retired.is_empty() && others.is_empty() && has_no_empty_folder(root, dir)?)
 }
 
 pub fn snap_content_bytes(entry: &SnapshotEntry) -> Result<Vec<u8>, ShellError> {

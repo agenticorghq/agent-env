@@ -1,7 +1,9 @@
 pub mod catalog;
+pub mod conflicts;
 pub mod git_exclude;
 pub mod git_source;
 pub mod global;
+pub mod lock_recovery;
 pub mod mcp;
 pub mod model;
 pub mod persona;

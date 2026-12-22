@@ -23,6 +23,9 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | Command | Effect |
 | --- | --- |
 | `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, `cursor`, `copilot`, or `all`; default: the first three; `--check` exits `0/1/2`) |
+| `agent-env apply --rebuild-lock [--dry-run]` | After a branch merge, combine both branches' declarations and rebuild the lock from Git ([details](#merging-branches)) |
+| `agent-env diff [path...] [--json]` | Compare managed files that you changed with AgentEnv's version |
+| `--keep [path...]` / `--overwrite [path...]` on `apply`, `update`, and repo `profile`, `skill` and `plugin` `install`/`remove`, `skill update`, `mcp` `add`/`remove` and `catalog` `use`/`update`/`unuse` | Settle files that differ from what AgentEnv would write ([details](#when-a-file-conflicts)) |
 | `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + the repo's shared catalog, or `~/.agent-env/catalog.json` when it has none) |
 | `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
 | `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
@@ -226,7 +229,7 @@ The file has the same format as `~/.agent-env/catalog.json`, with one addition: 
 - **What changes when.** `agent-env update` keeps the pin. `catalog use` and `catalog update` also refresh every installed profile, and stop without changing anything if the new version lacks one of them.
 - **Your personal catalog** is not used for shared declarations in such a repository, so nobody can commit something that teammates cannot reproduce. It still works for `--local` skills, which `skill list` marks as `personal (--local)`.
 - **Machine setup is out of reach.** A `global` section in a shared catalog is ignored.
-- **Do not edit `.agents/catalog.json`.** An edited copy is never used, and commands stop rather than overwrite it. To recover, delete it and run `agent-env apply`. To change the catalog, change its source, then run `catalog update`.
+- **Do not edit `.agents/catalog.json`.** An edited copy is never used, and commands stop rather than overwrite it. To recover, run `agent-env apply --overwrite .agents/catalog.json`, or delete it and run `agent-env apply`. It cannot be kept with `--keep`. To change the catalog, change its source, then run `catalog update`.
 - **Dropping it.** `catalog unuse` keeps installed profiles as they are locked, but they can no longer be updated.
 
 ### Monorepos
@@ -297,14 +300,60 @@ repo/
 ```
 
 - **Shared files** are committed; **local files** (`--local`) live under `.agents/.local/` with git-ignored `agent-env-local-*` aliases in `.git/info/exclude`.
-- **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten. Missing declarations with existing locks fail safely instead of pruning.
+- **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten unless you ask for it with `--overwrite`. Missing declarations with existing locks fail safely instead of pruning.
 - **Global files** live under `~/.agent-env/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-env` (plus `~/.local/bin/agent-env.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and `~/.copilot/copilot-instructions.md`.
 
 ---
 
+## When a file conflicts
+
+AgentEnv stops, changes nothing, and lists every file that differs from what it would write:
+
+| Listed as | Meaning |
+| --- | --- |
+| `edited` | You changed a file that AgentEnv wrote |
+| `existing` | A file or folder was already there, such as your own skill with the same name |
+| `extra` | A file inside a managed skill that AgentEnv does not write |
+
+Look at the differences, then run the same command again with your choice:
+
+```sh
+agent-env diff                                              # Lines with - are AgentEnv's, lines with + are yours
+agent-env apply --keep .agents/skills/ui/SKILL.md           # Keep yours
+agent-env apply --overwrite                                 # Take AgentEnv's version of everything else
+agent-env profile install react --keep .agents/skills/ui    # Install a profile around a skill you already have
+```
+
+- Without paths, a flag covers every conflicting file. With paths (files or folders, relative to the repository root), it covers only those, and a longer path wins over a shorter one.
+- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If a new version has a folder where you kept a file or link, that folder's files are left out until you hand the file back. If you remove the profile, a kept file stays on disk. If a change would install the skill in another folder, as when a monorepo starts to share one copy, the command stops and says where to move your file. If only some components get their own copy, it says which.
+- **Overwritten files are saved first** under `.agents/.state/replaced/`, which Git ignores.
+- Files that you add to a `--local` skill's folder are yours: they are never reported or removed.
+- Files inside a plugin package are validated as a whole, so they can only be overwritten.
+- For an MCP server, the message says how to settle that one entry. These flags do not apply to it.
+- These flags work on repository files. For a changed file in your home directory, `agent-env machine apply` stops and says how to get past it.
+- A lock with kept files needs an AgentEnv version that has these flags; older versions report `Invalid receipt`.
+
+## Merging branches
+
+When two branches both change profiles or skills, Git reports conflicts in `.agents/env.json`, `.agents/env.lock.json` and `AGENTS.md`. The lock is sealed with a checksum, so do not merge it by hand. Instead run:
+
+```sh
+agent-env apply --rebuild-lock
+git add -A && git commit
+```
+
+This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way. If you committed `env.json` with conflict markers in it, resolve those by hand first. Once a squash merge is committed, Git no longer knows the other side, so the command lists the files whose record is lost.
+
+- It stops when both branches changed the same declared skill or plugin, when the conflict is in your own text or in a file you edited, or when the other branch's lock is damaged. The message says what to do.
+- A shared catalog that one branch pinned or updated is carried over. If both branches moved it to different versions, the command stops: choose one `catalog` entry in `.agents/env.json` and run it again.
+- MCP servers from both branches are combined as well, also in the agents' config files. Your own settings in those files are never dropped: if they conflict, resolve that conflict first.
+- If both branches ran `update` and got different versions, it uses the current branch's and lists them. Run `agent-env update` afterwards for the latest.
+- If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
+- Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and the file is still exactly what Git made of them. If you changed it afterwards, staged or not, it is listed as `edited`. After `git merge --squash` or `git stash pop`, files that Git combined without a conflict are also listed as `edited`, because Git does not say where they came from; `--overwrite` is right if you did not change them. Copies go to `.agents/.state/replaced/`.
+
 ## CI check
 
-`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited, is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.
+`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited (and not [kept](#when-a-file-conflicts)), is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
