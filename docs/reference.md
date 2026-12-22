@@ -171,7 +171,7 @@ The same settings in JSON (`persona create --stdin`, `catalog create --stdin`), 
 
 | Setting | Claude Code | Codex | Antigravity | Cursor | Copilot |
 |---|---|---|---|---|---|
-| `model` | Alias, full model ID or `inherit` | Model ID | `inherit`, `flash` or `pro` | Model ID or `inherit`; options such as `[effort=high]` | Model ID |
+| `model` | Alias, full model ID or `inherit` | Model ID | `inherit`, `flash` or `pro` | Model ID or `inherit`; options such as `[effort=high]` | Model ID or display name |
 | `tools` (permitted tools) | Only these; accepts `Bash(git log *)` and `mcp__server__*` | Not supported | Exact names; see below | Not supported | Aliases such as `read`, `edit`, `execute` or `search`, and `server/*` or `server/tool` |
 | `disallowedTools` (all but these) | Yes: bare tool names, `mcp__server` or `mcp__*`; no parentheses | Not supported | Not supported | Not supported | Not supported |
 

@@ -23,9 +23,13 @@ static MODEL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$").unwrap());
 static CLAUDE_TOOL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_-]*\*?(?:\([^()\r\n]+\))?$").unwrap());
-/// Cursor accepts options after the model ID, such as `[effort=high,context=300k]`.
+/// Cursor accepts options after the model ID, such as `[effort=high,context=300k]` or `[]`.
 static CURSOR_MODEL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}(?:\[[A-Za-z0-9._=,-]{1,127}\])?$").unwrap()
+    Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}(?:\[[A-Za-z0-9._=,-]{0,127}\])?$").unwrap()
+});
+/// Copilot in VS Code also matches display names, such as `Name 4.5 (copilot)`.
+static COPILOT_MODEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9._:/@() -]{0,126}[A-Za-z0-9)])?$").unwrap()
 });
 /// `*`, an alias such as `read`, or `server/tool` and `server/*`.
 static COPILOT_TOOL_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -275,10 +279,10 @@ fn validate_agent(agent: &str, label: &str) -> Result<(), ShellError> {
 }
 
 fn validate_model(agent: &str, model: &str, label: &str) -> Result<(), ShellError> {
-    let format = if agent == "cursor" {
-        &*CURSOR_MODEL_RE
-    } else {
-        &*MODEL_RE
+    let format = match agent {
+        "cursor" => &*CURSOR_MODEL_RE,
+        "copilot" => &*COPILOT_MODEL_RE,
+        _ => &*MODEL_RE,
     };
     if !format.is_match(model) {
         return Err(ShellError::runtime(format!(
@@ -374,6 +378,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.cursor_frontmatter(), "model: \"gpt-x[effort=high,context=300k]\"\n");
+        for raw in [
+            json!({"model": {"cursor": "composer-2.5[]"}}),
+            json!({"model": {"copilot": "Claude Opus 4.5 (copilot)"}}),
+        ] {
+            overlay(PersonaSettings::default(), raw).unwrap();
+        }
         assert_eq!(
             s.copilot_frontmatter(),
             "model: \"gpt-x\"\ntools: [\"read\",\"docs/*\",\"github/get_issue\"]\n"
@@ -423,6 +433,7 @@ mod tests {
             (json!({"model": {"codex": "inherit"}}), "leave it unset"),
             (json!({"model": {"agy": "pro", "antigravity": "pro"}}), "more than once"),
             (json!({"model": {"copilot": "inherit"}}), "leave it unset"),
+            (json!({"model": {"copilot": "a\nb"}}), "not a valid model name"),
             (json!({"model": {"cursor": "a b"}}), "not a valid model name"),
             (json!({"tools": {"codex": ["shell"]}}), "not supported"),
             (json!({"tools": {"cursor": ["read"]}}), "not supported"),
