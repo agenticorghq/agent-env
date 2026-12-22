@@ -257,3 +257,59 @@ fn cli_catalog_stdin_create_show_remove_and_profile_lifecycle() {
         .assert()
         .success();
 }
+
+#[test]
+fn cli_persona_model_and_tools_flags() {
+    let home = TempDir::new().unwrap();
+    let persona = |args: &[&str]| {
+        let mut cmd = cargo_bin_cmd!("agent-env");
+        cmd.env("HOME", home.path()).arg("persona").args(args);
+        cmd.assert()
+    };
+
+    persona(&[
+        "create", "auditor", "--description", "Audits", "--skills", "api-security",
+        "--model", "claude=sonnet", "--model", "codex=gpt-x",
+        "--tools", "claude=Read,Agent(worker, researcher)",
+        "--disallowed-tools", " claude = Edit ",
+    ])
+    .success();
+    persona(&["create", "auditor", "--model", "codex="]).success();
+
+    let out = persona(&["show", "auditor", "--json"]).success().get_output().stdout.clone();
+    let shown: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(shown["model"], serde_json::json!({"claude": "sonnet"}));
+    assert_eq!(
+        shown["tools"],
+        serde_json::json!({"claude": ["Read", "Agent(worker, researcher)"]})
+    );
+    persona(&["show", "auditor"])
+        .success()
+        .stdout(predicate::str::contains("Model: claude=sonnet"))
+        .stdout(predicate::str::contains("Disallowed tools: claude=Edit"));
+
+    // Mistakes fail with a message and save nothing.
+    persona(&["create", "auditor", "--model", "sonnet"])
+        .code(2)
+        .stderr(predicate::str::contains("<agent>=<value>"));
+    persona(&["create", "auditor", "--tools", "claude=,"])
+        .code(2)
+        .stderr(predicate::str::contains("use --tools claude= to clear it"));
+    persona(&["create", "auditor", "--tools", "codex=shell"])
+        .failure()
+        .stderr(predicate::str::contains("not supported"));
+    let after = persona(&["show", "auditor", "--json"]).success().get_output().stdout.clone();
+    assert_eq!(out, after);
+}
+
+#[test]
+fn cli_clearing_a_setting_of_an_unknown_persona_fails() {
+    let home = TempDir::new().unwrap();
+    cargo_bin_cmd!("agent-env")
+        .env("HOME", home.path())
+        .args(["persona", "create", "nobody", "--no-input", "--model", "claude="])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("requires description"));
+    assert!(!home.path().join(".agent-env/catalog.json").exists());
+}

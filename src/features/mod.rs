@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod completion;
 pub mod machine;
+pub mod mcp;
 pub mod persona;
 pub mod plugin;
 pub mod profile;

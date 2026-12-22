@@ -19,4 +19,4 @@ labels: ["bug"]
 
 - OS & architecture (e.g., macOS arm64, Ubuntu 24.04 x64):
 - `agent-env version` output:
-- Harnesses in use (`claude`, `codex`, `antigravity`):
+- Harnesses in use (`claude`, `codex`, `antigravity`, `cursor`, `copilot`):
