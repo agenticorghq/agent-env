@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 
-use crate::features::{catalog, completion, machine, persona, plugin, profile, repo, skill};
+use crate::features::{catalog, completion, machine, mcp, persona, plugin, profile, repo, skill};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +67,9 @@ pub enum Command {
 
     /// Install or remove repository-scoped native plugins
     Plugin(plugin::PluginArgs),
+
+    /// Add, list, or remove project MCP servers for every selected agent
+    Mcp(mcp::McpArgs),
 
     /// Inspect, create, or remove local ~/.agent-env/catalog.json overlay entries
     Catalog(catalog::CatalogArgs),

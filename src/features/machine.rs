@@ -14,7 +14,7 @@ use crate::engine::global::{
     has_machine_setup, inspect_global,
 };
 use crate::engine::model::{
-    GitSource, NativePlugin, Skill, built_in_catalog, is_all_harnesses, parse_harness_list,
+    GitSource, NativePlugin, Skill, built_in_catalog, is_default_harnesses, parse_harness_list,
     validate_id, validate_plugin, validate_revision, validate_skill, validate_source,
 };
 use crate::engine::sources::{Sources, head};
@@ -64,7 +64,7 @@ pub enum MachineCmd {
         #[arg(long)]
         no_tools: bool,
 
-        /// Limit generated files to selected harnesses: claude, codex, antigravity, or all
+        /// Limit generated files to selected harnesses: claude, codex, antigravity, cursor, copilot, or all
         #[arg(long, value_name = "list", conflicts_with_all = ["check", "validate"])]
         harnesses: Option<String>,
 
@@ -413,7 +413,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &MachineArgs) -> Result<(), CliErro
 
             if let Some(ref chosen) = selected_harnesses {
                 if *dry_run {
-                    if is_all_harnesses(Some(chosen)) {
+                    if is_default_harnesses(Some(chosen)) {
                         catalog.global.harnesses = None;
                     } else {
                         catalog.global.harnesses = Some(chosen.clone());

@@ -24,6 +24,12 @@ pub fn multiselect_harnesses(detected: &[String]) -> Result<Vec<String>, ShellEr
             "Google Antigravity",
             "Generates .agents/agents, .gemini/config/skills, GEMINI.md",
         ),
+        ("cursor", "Cursor", "Generates .cursor/agents, .agents/skills, AGENTS.md"),
+        (
+            "copilot",
+            "GitHub Copilot",
+            "Generates .github/agents, .agents/skills, copilot-instructions.md",
+        ),
     ];
 
     let initial: Vec<&str> = if detected.is_empty() {

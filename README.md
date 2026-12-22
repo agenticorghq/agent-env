@@ -1,6 +1,6 @@
 # AgentEnv
 
-AgentEnv is **Desired State Configuration (DSC) for your coding agents**—keeping **Claude Code**, **Codex**, and **Google Antigravity** skills, personas, and instructions in sync across your repositories. Instead of manually copying prompt files, specialist definitions, and `AGENTS.md`/`CLAUDE.md` boilerplate between projects, you declare stack profiles (like `rust-backend`, `svelte`, or `react-native`) at the repo root or per monorepo directory and let AgentEnv reconcile the exact native files each agent expects.
+AgentEnv is **Desired State Configuration (DSC) for your coding agents**—keeping **Claude Code**, **Codex**, **Google Antigravity**, **Cursor**, and **GitHub Copilot** skills, personas, MCP servers, and instructions in sync across your repositories. Instead of manually copying prompt files, specialist definitions, and `AGENTS.md`/`CLAUDE.md` boilerplate between projects, you declare stack profiles (like `rust-backend`, `svelte`, or `react-native`) at the repo root or per monorepo directory and let AgentEnv reconcile the exact native files each agent expects.
 
 Under the hood, AgentEnv is a single standalone CLI with a built-in catalog of composable profiles, on-demand skills, and specialist personas—which you can enrich locally at any time without rebuilding. When you install or apply a profile, it saves your declaration in `.agents/env.json`, locks the resolved content in `.agents/env.lock.json`, and reconciles `.agents/`, `.claude/`, `.codex/`, and marked instruction blocks safely without overwriting your own files or running any background daemon.
 
@@ -12,7 +12,7 @@ curl -fsSL https://raw.githubusercontent.com/agenticorghq/agent-env/main/install
 
 ## 2. First-time machine setup (optional)
 
-Run once per machine to configure machine-level skills (`architecture-rules`, `engineering-protocol`, `agent-browser`, etc.), plugins, and tools. On first run, it detects which harnesses you have installed (`claude`, `codex`, `antigravity`) and asks which ones to configure:
+Run once per machine to configure machine-level skills (`architecture-rules`, `engineering-protocol`, `agent-browser`, etc.), plugins, and tools. On first run, it detects which harnesses you have installed (`claude`, `codex`, `antigravity`, `cursor`, `copilot`) and asks which ones to configure:
 
 ```sh
 agent-env machine apply
@@ -36,7 +36,7 @@ agent-env profile install svelte --path apps/web
 agent-env profile install rust-backend --path services/api
 ```
 
-Then run `claude`, `codex`, or `agy` at the repo root as usual. To limit a repo to specific harnesses, pass `--harnesses claude` (or `claude,codex`, `all`) on `profile install` or `apply`.
+Then run `claude`, `codex`, or `agy` at the repo root as usual. A repo configures those three by default. To choose others, pass `--harnesses claude,cursor` (or `copilot`, `all`) on `profile install` or `apply`.
 
 ## 4. Customize
 
@@ -47,6 +47,13 @@ agent-env skill install owner/repo --skill name --source-path skills/name
 agent-env plugin install supabase@supabase-agent-skills --source supabase/agent-skills
 agent-env machine skill install owner/repo --skill name --source-path skills/name
 agent-env machine plugin install supabase@supabase-agent-skills --source supabase/agent-skills
+```
+
+Add an MCP server once for every selected agent, without committing secrets:
+
+```sh
+agent-env mcp add playwright -- npx -y @playwright/mcp@latest
+agent-env mcp add github --url https://api.githubcopilot.com/mcp/ --bearer-env GITHUB_TOKEN
 ```
 
 Create or enrich reusable profiles and personas without rebuilding:

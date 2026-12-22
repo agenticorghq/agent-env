@@ -7,6 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
     GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
@@ -43,6 +44,9 @@ pub struct Receipt {
     pub bundle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created: Option<bool>,
+    /// Managed MCP servers in this file, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries: Option<BTreeMap<String, McpEntryReceipt>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,7 +171,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         let r_obj = raw_r
             .as_object()
             .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?;
-        let allowed = ["hash", "owned", "kind", "bundle", "created"];
+        let allowed = ["hash", "owned", "kind", "bundle", "created", "entries"];
         if !r_obj.keys().all(|k| allowed.contains(&k.as_str())) {
             return Err(ShellError::runtime(format!("Invalid receipt: {p}")));
         }
@@ -183,7 +187,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
         let kind = r_obj
             .get("kind")
             .and_then(|v| v.as_str())
-            .filter(|k| matches!(*k, "file" | "link" | "block"))
+            .filter(|k| matches!(*k, "file" | "link" | "block" | MCP_RECEIPT_KIND))
             .ok_or_else(|| ShellError::runtime(format!("Invalid receipt: {p}")))?;
         let bundle = match r_obj.get("bundle") {
             None => None,
@@ -204,6 +208,17 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 Some(b)
             }
         };
+        let entries: Option<BTreeMap<String, McpEntryReceipt>> = match r_obj.get("entries") {
+            None => None,
+            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                ShellError::runtime(format!("Invalid MCP server receipt: {p}"))
+            })?),
+        };
+        // Only named entries may be managed in a shared config file, never the file itself.
+        let is_mcp = kind == MCP_RECEIPT_KIND;
+        if is_mcp != is_mcp_path(p) || is_mcp != entries.as_ref().is_some_and(|e| !e.is_empty()) {
+            return Err(ShellError::runtime(format!("Invalid MCP server receipt: {p}")));
+        }
         files.insert(
             p.clone(),
             Receipt {
@@ -212,6 +227,7 @@ pub fn validate_lock_value(raw: &Value, global: bool) -> Result<Lock, ShellError
                 kind: kind.to_string(),
                 bundle,
                 created,
+                entries,
             },
         );
     }
@@ -286,6 +302,9 @@ fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
 
 pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
     let snap = snapshot(root, p)?;
+    if r.kind == MCP_RECEIPT_KIND {
+        return mcp_receipt_actual(p, &snap, r);
+    }
     let Some(entry) = snap else {
         return Ok(None);
     };
@@ -583,6 +602,17 @@ pub fn compile_global(
         emit_text(&mut wanted, ".gemini/GEMINI.md".to_string(), &instructions, true, true)?;
     }
 
+    if harnesses.contains("copilot") {
+        emit_text(
+            &mut wanted,
+            ".copilot/copilot-instructions.md".to_string(),
+            &instructions,
+            true,
+            true,
+        )?;
+    }
+
+    // Codex, Cursor and Copilot read ~/.agents/skills directly.
     let mut link_dirs = Vec::new();
     if harnesses.contains("claude") {
         link_dirs.push(".claude/skills");
@@ -634,7 +664,9 @@ pub fn compile_repo(
     let has_claude = harnesses.contains("claude");
     let has_codex = harnesses.contains("codex");
     let has_antigravity = harnesses.contains("antigravity");
-    let has_agents_doc = has_codex || has_antigravity;
+    let has_cursor = harnesses.contains("cursor");
+    let has_copilot = harnesses.contains("copilot");
+    let has_agents_doc = has_codex || has_antigravity || has_cursor || has_copilot;
     let root_doc_name = if has_agents_doc { "AGENTS.md" } else { "CLAUDE.md" };
 
     let mut route = Vec::new();
@@ -706,7 +738,7 @@ pub fn compile_repo(
             };
             let mut body_lines = vec![
                 format!(
-                    "You are the {} specialist. Own implementation and verification for {}.",
+                    "You are the {} specialist for {}. Own the work this role describes and verify it.",
                     agent.name, scope.path
                 ),
                 start_line,
@@ -736,7 +768,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".agents/agents/{n}/agent.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\nsubagent: true\n{}---\n\n{body}\n", agent.settings.antigravity_frontmatter()),
                     false,
                     false,
                 )?;
@@ -745,7 +777,7 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".claude/agents/{n}.md"),
-                    &format!("---\nname: {n}\ndescription: {desc_json}\n---\n\n{body}\n"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.claude_frontmatter()),
                     false,
                     false,
                 )?;
@@ -754,7 +786,25 @@ pub fn compile_repo(
                 emit_text(
                     &mut wanted,
                     format!(".codex/agents/{n}.toml"),
-                    &format!("name = {n_json}\ndescription = {desc_json}\ndeveloper_instructions = {body_json}\n"),
+                    &format!("name = {n_json}\ndescription = {desc_json}\n{}developer_instructions = {body_json}\n", agent.settings.codex_toml()),
+                    false,
+                    false,
+                )?;
+            }
+            if has_cursor {
+                emit_text(
+                    &mut wanted,
+                    format!(".cursor/agents/{n}.md"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.cursor_frontmatter()),
+                    false,
+                    false,
+                )?;
+            }
+            if has_copilot {
+                emit_text(
+                    &mut wanted,
+                    format!(".github/agents/{n}.agent.md"),
+                    &format!("---\nname: {n}\ndescription: {desc_json}\n{}---\n\n{body}\n", agent.settings.copilot_frontmatter()),
                     false,
                     false,
                 )?;
@@ -888,7 +938,7 @@ fn localize(
         }
     }
     let mut skill_link_dirs = Vec::new();
-    if harnesses.contains("codex") || harnesses.contains("antigravity") {
+    if ["codex", "antigravity", "cursor", "copilot"].iter().any(|h| harnesses.contains(*h)) {
         skill_link_dirs.push(".agents/skills");
     }
     if harnesses.contains("claude") {
@@ -998,8 +1048,11 @@ pub fn reconcile(
     for k in desired.keys() {
         all_paths.insert(k.clone());
     }
-    for k in old.files.keys() {
-        all_paths.insert(k.clone());
+    for (k, receipt) in &old.files {
+        // `reconcile_mcp` handles files that AgentEnv manages by entry.
+        if receipt.kind != MCP_RECEIPT_KIND {
+            all_paths.insert(k.clone());
+        }
     }
 
     for p in all_paths {
@@ -1073,6 +1126,7 @@ pub fn reconcile(
                         owned: previous.is_some_and(|prev| prev.owned) || existing_block.is_none(),
                         bundle: None,
                         created: Some(previous.is_some_and(|prev| prev.created == Some(true)) || before.is_none()),
+                        entries: None,
                     },
                 );
             } else if previous.is_some_and(|prev| prev.owned)
@@ -1123,6 +1177,7 @@ pub fn reconcile(
                     owned,
                     bundle: w.bundle.clone(),
                     created: None,
+                    entries: None,
                 },
             );
             if !identical {

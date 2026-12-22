@@ -1,6 +1,6 @@
 ---
 name: engineering-protocol
-description: Load for engineering workflow rules: scope and trust boundaries, Gortex navigation, verification commands, Cargo/sccache hygiene, delivery discipline, and local AgentEnv catalog updates.
+description: "Use when starting a coding task in a repository managed by AgentEnv, when navigating code with Gortex or configuring Cargo caches, or when creating an AgentEnv profile, persona or skill."
 ---
 
 # Global Engineering Protocol
