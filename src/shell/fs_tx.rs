@@ -576,8 +576,16 @@ pub fn assert_snapshots(
     root: &Path,
     observations: &BTreeMap<String, Snapshot>,
 ) -> Result<(), ShellError> {
+    assert_snapshots_among(root, observations, &[])
+}
+
+fn assert_snapshots_among(
+    root: &Path,
+    observations: &BTreeMap<String, Snapshot>,
+    ops: &[Op],
+) -> Result<(), ShellError> {
     for (p, expected) in observations {
-        if !same_snap(&snapshot(root, p)?, expected) {
+        if !same_snap(&snapshot_among(root, p, ops)?, expected) {
             return Err(ShellError::runtime(format!(
                 "Changed since observation; retry without overwriting edits: {p}"
             )));
@@ -740,7 +748,7 @@ pub fn transaction_with_moves(
         }
         let mut final_expected = observations.clone();
         final_expected.retain(|p, _| !ops.iter().any(|o| o.path == *p));
-        assert_snapshots(root, &final_expected)?;
+        assert_snapshots_among(root, &final_expected, ops)?;
         for o in ops {
             if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
                 return Err(ShellError::runtime(format!("Changed during apply: {}", o.path)));
@@ -752,9 +760,13 @@ pub fn transaction_with_moves(
     if let Err(err) = apply_res {
         let msg = err.to_string();
         return match recover(root, state) {
-            Ok(()) => Err(ShellError::runtime(format!(
-                "{msg}; file transaction rolled back"
-            ))),
+            Ok(()) => Err(ShellError::Runtime {
+                message: format!("{msg}; file transaction rolled back"),
+                help: match err {
+                    ShellError::Runtime { help, .. } => help,
+                    _ => None,
+                },
+            }),
             Err(rec) => Err(ShellError::runtime(format!(
                 "{msg}; rollback blocked: {rec}; preserve the pending journal"
             ))),

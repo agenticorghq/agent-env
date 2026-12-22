@@ -5,7 +5,9 @@
 //! pinned, and which branch changed it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -16,11 +18,12 @@ use crate::engine::model::{
 };
 use crate::engine::project::{SHARED_LOCK, SHARED_PATH, resolve_recipe};
 use crate::engine::render::{
-    BEGIN_MARKER, END_MARKER, Lock, Receipt, block_range, empty_lock, receipt_fingerprint, receipt_hash,
+    BEGIN_MARKER, END_MARKER, Lock, Receipt, block_range, empty_lock, receipt_hash,
     seal_lock, validate_lock_value,
 };
 use crate::engine::sources::repo_git;
 use crate::shell::error::ShellError;
+use crate::shell::exec::resolve_executable;
 use crate::shell::fs_tx::{
     Snapshot, SnapshotEntry, file_snap, link_snap, snap_text, snapshot,
 };
@@ -50,8 +53,6 @@ struct Side {
 struct Merge {
     base: Option<Side>,
     base_tree: Tree,
-    /// What Git made of the merge: the index, or the merge commit.
-    result: Tree,
     ours: Side,
     theirs: Option<Side>,
     /// The result of an earlier rebuild that is not committed yet.
@@ -233,7 +234,6 @@ fn find_merge(root: &Path) -> Result<Merge, ShellError> {
             base_tree: base.as_ref().map(|b| read_tree(root, b)).unwrap_or_default(),
             // Without a usable ancestor, every difference counts as a change on both sides.
             base: base.and_then(|b| side_at(root, &b)),
-            result: read_tree(root, ":0"),
             ours: current,
             theirs: Some(incoming),
             applied: working_side(root),
@@ -258,7 +258,6 @@ fn find_merge(root: &Path) -> Result<Merge, ShellError> {
     let single = |ours: Side| Merge {
         base: None,
         base_tree: Tree::default(),
-        result: Tree::default(),
         ours,
         theirs: None,
         applied: None,
@@ -303,7 +302,6 @@ fn find_merge(root: &Path) -> Result<Merge, ShellError> {
         if let Some(theirs) = &mut merge.theirs {
             theirs.name = short(&second).trim().to_string();
         }
-        merge.result = read_tree(root, &commit);
         return Ok(merge);
     }
     Err(ShellError::runtime_with_help(
@@ -696,18 +694,105 @@ fn is_unmerged(root: &Path, path: &str) -> bool {
     git_text(root, &["ls-files", "--unmerged", "--", path]).is_some_and(|l| !l.trim().is_empty())
 }
 
-/// Whether the content on disk is Git's combination of two changed versions, and not a later edit.
-fn combined_by_git(root: &Path, merge: &Merge, path: &str) -> Result<bool, ShellError> {
-    if is_unmerged(root, path) {
-        return Ok(true);
+/// A merged text with every conflict settled for one side and then the other. This ignores how the
+/// conflicts are labelled, split up or styled. `None` when the markers do not form whole conflicts.
+fn both_readings(text: &str) -> Option<[String; 2]> {
+    let mut readings = [String::new(), String::new()];
+    // The sides that the current line belongs to; the common ancestor belongs to neither.
+    let mut within = [true, true];
+    for line in text.split_inclusive('\n') {
+        within = match within {
+            [true, true] if line.starts_with("<<<<<<< ") => [true, false],
+            [true, false] if line.starts_with("||||||| ") => [false, false],
+            [_, false] if line.trim_end() == "=======" => [false, true],
+            [false, true] if line.starts_with(">>>>>>> ") => [true, true],
+            _ => {
+                for (reading, _) in readings.iter_mut().zip(within).filter(|(_, belongs)| *belongs) {
+                    reading.push_str(line);
+                }
+                continue;
+            }
+        };
     }
+    (within == [true, true]).then_some(readings)
+}
+
+/// What Git makes of three versions, with the line matching of plain `git merge-file` and with the
+/// one that `git merge` uses. Old versions of Git only have the first.
+fn merges_by_git(base: &str, ours: &str, theirs: &str) -> Result<Vec<String>, ShellError> {
+    let temp = tempfile::Builder::new().prefix("agent-env-merge-").tempdir()?;
+    for (name, text) in [("ours", ours), ("base", base), ("theirs", theirs)] {
+        fs::write(temp.path().join(name), text)?;
+    }
+    let git = resolve_executable("git", std::env::var("PATH").ok().as_deref())
+        .ok_or_else(|| ShellError::runtime("git not found on PATH"))?;
+    let mut results = Vec::new();
+    for algorithm in [None, Some("--diff-algorithm=histogram")] {
+        let out = Command::new(&git)
+            .args(["merge-file", "-p"])
+            .args(algorithm)
+            .args(["ours", "base", "theirs"])
+            .current_dir(temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CEILING_DIRECTORIES", temp.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .stdin(Stdio::null())
+            .output()?;
+        // The exit code is the number of conflicts, up to 127.
+        if out.status.code().is_some_and(|code| code <= 127) {
+            results.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+    }
+    Ok(results)
+}
+
+/// Whether the content on disk is exactly what Git makes of two changed versions, conflicts
+/// included. Any difference is an edit. In an instruction file only AgentEnv's block counts.
+fn combined_by_git(root: &Path, merge: &Merge, path: &str, is_block: bool) -> Result<bool, ShellError> {
     let Some(theirs) = &merge.theirs else { return Ok(false) };
-    let versions = [&merge.ours.tree, &theirs.tree, &merge.base_tree].map(|t| t.entries.get(path));
-    if versions[0] == versions[1] || versions[..2].contains(&versions[2]) {
+    let trees = [&merge.base_tree, &merge.ours.tree, &theirs.tree];
+    let entries = trees.map(|t| t.entries.get(path));
+    if entries[1] == entries[2] || entries[1..].contains(&entries[0]) {
         return Ok(false);
     }
-    let result = committed(root, &merge.result, path)?;
-    Ok(result.is_some() && receipt_fingerprint(&result) == receipt_fingerprint(&snapshot(root, path)?))
+    let OnDisk::Entry(Some(SnapshotEntry::File { mode, .. })) = on_disk(root, path)? else {
+        return Ok(false);
+    };
+    let (mut texts, mut modes) = (Vec::new(), Vec::new());
+    for tree in trees {
+        match committed(root, tree, path)? {
+            entry @ Some(SnapshotEntry::File { .. }) => {
+                let Ok(text) = snap_text(&entry) else { return Ok(false) };
+                texts.push(text);
+                if let Some(SnapshotEntry::File { mode, .. }) = entry {
+                    modes.push(mode);
+                }
+            }
+            // Added on both sides.
+            None if texts.is_empty() => texts.push(String::new()),
+            _ => return Ok(false),
+        }
+    }
+    if !is_block && !modes.contains(&mode) {
+        return Ok(false);
+    }
+    let relevant = |text: &str| -> Option<[Option<String>; 2]> {
+        let mut parts = [None, None];
+        for (part, reading) in parts.iter_mut().zip(both_readings(text)?) {
+            *part = if is_block {
+                block_range(&reading).ok()?.map(|b| b.raw.to_string())
+            } else {
+                Some(reading)
+            };
+        }
+        Some(parts)
+    };
+    let Some(found) = relevant(&snap_text(&snapshot(root, path)?)?) else { return Ok(false) };
+    Ok(merges_by_git(&texts[0], &texts[1], &texts[2])?
+        .iter()
+        .any(|merged| relevant(merged).as_ref() == Some(&found)))
 }
 
 /// Whether Git left a conflict in a file. Text that merely shows conflict markers does not count.
@@ -744,7 +829,7 @@ fn unresolved(path: &str, detail: &str) -> ShellError {
 fn settle_instructions(path: &str, text: &str) -> Result<String, ShellError> {
     let collapsed = collapse_blocks(text);
     let by_hand = format!(
-        "Resolve the conflict in your own text and leave one AgentEnv block, from `{BEGIN_MARKER}` to `{END_MARKER}`, with any content"
+        "Resolve the conflict in your own text and leave one AgentEnv block, from `{BEGIN_MARKER}` to `{END_MARKER}`, as one of the branches had it"
     );
     let block = block_range(&collapsed)
         .map_err(|_| unresolved(path, &by_hand))?
@@ -796,7 +881,7 @@ fn merged_files(
             let generated = !origins.is_empty()
                 && origins.iter().all(|o| *o == Origin::Generated)
                 && !records.iter().any(|r| r.is_kept())
-                && combined_by_git(root, merge, path)?;
+                && combined_by_git(root, merge, path, is_block)?;
             if conflicted && resolution.keeps_by_name(path) {
                 return Err(unresolved(path, "Resolve its conflict markers before keeping it"));
             }

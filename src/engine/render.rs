@@ -298,7 +298,7 @@ pub fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
         return Err(ShellError::runtime_with_help(
             "Malformed or duplicate AgentEnv instruction block",
             format!(
-                "Leave exactly one block, from `{BEGIN_MARKER}` to `{END_MARKER}`, or delete every marker line and run `agent-env apply` to write a new block"
+                "Leave exactly one block, from `{BEGIN_MARKER}` to `{END_MARKER}`, or delete every marker line and apply again to write a new block"
             ),
         ));
     }
@@ -1181,7 +1181,8 @@ pub fn reconcile_with(
         } else {
             String::new()
         };
-        let existing_block = block_range(&original).map_err(|e| in_file(e, &p))?;
+        let existing_block = block_range(&original)
+            .map_err(|e| in_file(e, &if global { format!("~/{p}") } else { p.clone() }))?;
         let next = match wanted {
             Some(w) if is_block => Some(snap_text(&Some(w.value.clone()))?),
             _ => None,
@@ -1208,11 +1209,13 @@ pub fn reconcile_with(
         let owned_before = previous.is_some_and(|prev| prev.owned);
         // A folder that holds nothing but files being retired goes away with them.
         let makes_way = is_directory && wanted.is_some() && only_retired_files(root, &p, desired, old)?;
+        // Where the new version has a folder, a file cannot stay unless the user keeps it.
+        let blocks_folder = before.is_some() && folder_member(desired, &p).is_some();
         let kind = if identical || makes_way {
             None
         } else if edited {
             Some(ConflictKind::Edited)
-        } else if wanted.is_some() && occupied && !owned_before {
+        } else if (wanted.is_some() || blocks_folder) && occupied && !owned_before {
             Some(ConflictKind::Existing)
         } else {
             None
@@ -1240,7 +1243,17 @@ pub fn reconcile_with(
                     continue;
                 }
                 // Retiring a path never touches content that was not AgentEnv's to begin with.
-                Decision::Overwrite if wanted.is_some() || owned_before => {
+                Decision::Overwrite if wanted.is_some() || owned_before || blocks_folder => {
+                    let inside = format!("{p}/");
+                    if is_directory
+                        && let Some(kept) =
+                            old.files.iter().find(|(f, r)| f.starts_with(&inside) && r.is_kept())
+                    {
+                        return Err(ShellError::runtime_with_help(
+                            format!("A file has to replace the folder {p}, but you kept {}", kept.0),
+                            format!("Add `--overwrite {p}` to replace the whole folder (AgentEnv saves a copy first), or `--keep {p}` to keep it"),
+                        ));
+                    }
                     replacing = true;
                     out.replaced.push(p.clone());
                     if is_directory {
@@ -1332,7 +1345,7 @@ pub fn reconcile_with(
                     after: wanted_snap,
                 });
             }
-        } else if owned_before && before.is_some() {
+        } else if (owned_before || replacing) && before.is_some() {
             out.operations.push(Op {
                 path: p,
                 before: before.take(),
@@ -1419,9 +1432,45 @@ pub fn reconcile_with(
     out.observations.retain(|p, _| stays(p));
     out.conflicts.retain(|c| stays(&c.path));
     out.replaced.retain(|p| stays(p));
+    // A kept file where the new version has a folder keeps that folder's files out. Its record joins
+    // their bundle, so that handing the file back fetches them.
+    for p in &out.kept {
+        let (Some(member), Some(receipt)) = (folder_member(desired, p), out.records.get_mut(p)) else {
+            continue;
+        };
+        if !matches!(on_disk(root, p)?, OnDisk::Entry(Some(_))) {
+            continue;
+        }
+        receipt.hash = sha256_hex(b"");
+        receipt.bundle = member.bundle.clone();
+        let inside = format!("{p}/");
+        out.operations.retain(|o| !o.path.starts_with(&inside));
+        out.records.retain(|r, _| !r.starts_with(&inside));
+    }
     // Removals come first, so that a folder can give way to a file of the same name.
     out.operations.sort_by_key(|o| o.after.is_some());
     Ok(out)
+}
+
+/// A wanted file below `path`, which makes `path` a folder in the new version.
+fn folder_member<'a>(desired: &'a BTreeMap<String, Wanted>, path: &str) -> Option<&'a Wanted> {
+    let inside = format!("{path}/");
+    let (first, wanted) = desired.range(inside.clone()..).next()?;
+    first.starts_with(&inside).then_some(wanted)
+}
+
+/// Whether a folder has no empty folder in it, which removing its files would leave behind.
+fn has_no_empty_folder(root: &Path, dir: &str) -> Result<bool, ShellError> {
+    let mut is_empty = true;
+    for entry in fs::read_dir(safe_path(root, dir)?)? {
+        let entry = entry?;
+        is_empty = false;
+        let inner = format!("{dir}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type()?.is_dir() && !has_no_empty_folder(root, &inner)? {
+            return Ok(false);
+        }
+    }
+    Ok(!is_empty)
 }
 
 fn only_retired_files(
@@ -1439,7 +1488,7 @@ fn only_retired_files(
     }
     let mut others = Vec::new();
     walk_extras(root, dir, &retired.iter().copied().collect(), &mut others)?;
-    Ok(!retired.is_empty() && others.is_empty())
+    Ok(!retired.is_empty() && others.is_empty() && has_no_empty_folder(root, dir)?)
 }
 
 pub fn snap_content_bytes(entry: &SnapshotEntry) -> Result<Vec<u8>, ShellError> {

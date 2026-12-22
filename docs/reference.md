@@ -161,7 +161,7 @@ agent-env profile install react --keep .agents/skills/ui    # Install a profile 
 ```
 
 - Without paths, a flag covers every conflicting file. With paths (files or folders, relative to the repository root), it covers only those, and a longer path wins over a shorter one.
-- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If you remove the profile, a kept file stays on disk.
+- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If a new version has a folder where you kept a file, that folder's files are left out until you hand the file back. If you remove the profile, a kept file stays on disk.
 - **Overwritten files are saved first** under `.agents/.state/replaced/`, which Git ignores.
 - Files inside a plugin package are validated as a whole, so they can only be overwritten.
 - These flags work on repository files. For a changed file in your home directory, `agent-env machine apply` stops and says how to get past it.
@@ -181,7 +181,7 @@ This combines the declarations of both branches, keeps the versions that they ha
 - It stops when both branches changed the same declared skill or plugin, when the conflict is in your own text or in a file you edited, or when the other branch's lock is damaged. The message says what to do.
 - If both branches ran `update` and got different versions, it uses the current branch's and lists them. Run `agent-env update` afterwards for the latest.
 - If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
-- Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and nobody changed the result. Copies go to `.agents/.state/replaced/`.
+- Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and the file is still exactly what Git made of them. If you changed it afterwards, staged or not, it is listed as `edited`. Copies go to `.agents/.state/replaced/`.
 
 ## Shell completion
 

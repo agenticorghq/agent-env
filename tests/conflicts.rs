@@ -1124,6 +1124,180 @@ fn an_update_can_turn_a_folder_into_a_file_and_back() {
     assert_clean(root, &folder);
 }
 
+/// Both branches updated the protocol skill, in different lines or in the same one.
+fn updated_on_both(same_line: bool) -> (TempDir, Catalog) {
+    let lines = |first: &str, last: &str| format!("{first}\n\nA\n\nB\n\nC\n\nD\n\n{last}");
+    let mut cat = offline_catalog();
+    set_body(&mut cat, "engineering-protocol", &lines("One", "One"));
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &cat, "rust-backend");
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    let mut other = cat.clone();
+    set_body(&mut other, "engineering-protocol", &lines("Two", "One"));
+    update(root, &other).unwrap();
+    commit(root, "two");
+    git(root, &["checkout", "-q", "main"]);
+    set_body(&mut cat, "engineering-protocol", &if same_line { lines("Three", "One") } else { lines("One", "Three") });
+    update(root, &cat).unwrap();
+    commit(root, "three");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    assert_eq!(read(root, PROTOCOL).contains("<<<<<<<"), same_line);
+    (tmp, cat)
+}
+
+#[test]
+fn rebuild_lock_tells_an_edit_from_what_git_merged() {
+    let assert_edited = |root: &Path, cat: &Catalog, case: &str| {
+        let err = rebuild(root, cat, &mut Sources::default()).err().expect(case);
+        assert!(err.to_string().contains(&format!("{PROTOCOL} (edited)")), "{case}: {err}");
+        let options = ApplyProjectOptions {
+            rebuild_lock: true,
+            resolution: flags(root, Some(&[]), None).resolution,
+            ..Default::default()
+        };
+        apply_project(root, cat, options, &mut Sources::default()).unwrap();
+        assert!(read(root, PROTOCOL).contains("My own line."), "{case}");
+        assert_clean(root, cat);
+    };
+
+    for same_line in [false, true] {
+        let (tmp, cat) = updated_on_both(same_line);
+        rebuild(tmp.path(), &cat, &mut Sources::default()).unwrap();
+        assert!(read(tmp.path(), PROTOCOL).contains("Three"));
+        assert_clean(tmp.path(), &cat);
+        // Edited after the rebuild, with Git still calling the file unmerged.
+        edit(tmp.path(), PROTOCOL);
+        assert_edited(tmp.path(), &cat, "after a rebuild");
+    }
+
+    let (tmp, cat) = updated_on_both(false);
+    edit(tmp.path(), PROTOCOL);
+    git(tmp.path(), &["add", PROTOCOL]);
+    assert_edited(tmp.path(), &cat, "staged");
+
+    let (tmp, cat) = updated_on_both(false);
+    edit(tmp.path(), PROTOCOL);
+    write(tmp.path(), SHARED_LOCK, "{}\n");
+    commit(tmp.path(), "bad merge");
+    assert_edited(tmp.path(), &cat, "in the merge commit");
+
+    let (tmp, cat) = updated_on_both(true);
+    write(tmp.path(), PROTOCOL, "---\nname: engineering-protocol\n---\nMy own line.\n");
+    assert_edited(tmp.path(), &cat, "own resolution");
+
+    // An edit next to markers that are still there cannot be kept as it is.
+    let (tmp, cat) = updated_on_both(true);
+    edit(tmp.path(), PROTOCOL);
+    let err = rebuild(tmp.path(), &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("Unresolved merge conflict"), "{err}");
+    assert!(read(tmp.path(), PROTOCOL).contains("My own line."));
+}
+
+#[test]
+fn a_kept_file_where_an_update_has_a_folder_can_stay_or_be_handed_back() {
+    let with = |extra: &str| {
+        let mut cat = offline_catalog();
+        let files = cat.skills.get_mut("architecture-rules").unwrap().files.as_mut().unwrap();
+        files.insert(extra.to_string(), "Text\n".to_string());
+        cat
+    };
+    let (folder, file) = (with("refs/a.md"), with("refs"));
+    let refs = ".agents/skills/architecture-rules/refs";
+    let update_with = |root: &Path, cat: &Catalog, keep: Option<&[&str]>, overwrite: Option<&[&str]>| {
+        let options = ApplyProjectOptions {
+            update: true,
+            resolution: flags(root, keep, overwrite).resolution,
+            ..Default::default()
+        };
+        apply_project(root, cat, options, &mut Sources::default())
+    };
+
+    // Kept before the update, or with it.
+    for before in [true, false] {
+        let tmp = repo();
+        let root = tmp.path();
+        install(root, &file, "rust-backend");
+        edit(root, refs);
+        if before {
+            apply_with(root, &file, Some(&[]), None).unwrap();
+            update(root, &folder).unwrap();
+        } else {
+            update_with(root, &folder, Some(&[]), None).unwrap();
+        }
+        assert!(read(root, refs).contains("My own line."));
+        assert_clean(root, &folder);
+        update_with(root, &folder, None, Some(&[])).unwrap();
+        diff_project(root, &folder, &mut Sources::default()).unwrap();
+        apply_with(root, &folder, None, None).unwrap();
+        assert!(read(root, refs).contains("My own line."));
+        if before {
+            apply_with(root, &folder, None, Some(&[refs])).unwrap();
+            assert!(fs::read_to_string(saved_copy(root, refs)).unwrap().contains("My own line."));
+        } else {
+            fs::remove_file(root.join(refs)).unwrap();
+            apply_with(root, &folder, None, None).unwrap();
+        }
+        assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+        assert_clean(root, &folder);
+    }
+
+    // A file of the user's own that AgentEnv has no record of.
+    for keep in [true, false] {
+        let tmp = repo();
+        let root = tmp.path();
+        install(root, &offline_catalog(), "rust-backend");
+        write(root, refs, "Mine\n");
+        let all: Option<&[&str]> = Some(&[]);
+        update_with(root, &folder, all.filter(|_| keep), all.filter(|_| !keep)).unwrap();
+        assert_clean(root, &folder);
+        if keep {
+            assert_eq!(read(root, refs), "Mine\n");
+            apply_with(root, &folder, None, Some(&[refs])).unwrap();
+        }
+        assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+        assert_eq!(fs::read_to_string(saved_copy(root, refs)).unwrap(), "Mine\n");
+        assert_clean(root, &folder);
+    }
+
+    // The other way round: a kept file in a folder that has to become a file.
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &folder, "rust-backend");
+    let inner = format!("{refs}/a.md");
+    edit(root, &inner);
+    apply_with(root, &folder, Some(&[]), None).unwrap();
+    let err = update_with(root, &file, None, Some(&[])).err().unwrap();
+    assert!(err.to_string().contains(&inner), "{err}");
+    assert!(help_of(err).contains(&format!("--overwrite {refs}")));
+    update_with(root, &file, None, Some(&[refs])).unwrap();
+    assert_eq!(read(root, refs), "Text\n");
+    assert!(fs::read_to_string(saved_copy(root, &inner)).unwrap().contains("My own line."));
+    assert_clean(root, &file);
+
+    // An empty folder inside is moved away too.
+    let tmp = repo();
+    let root = tmp.path();
+    install(root, &folder, "rust-backend");
+    fs::create_dir_all(root.join(refs).join("old/older")).unwrap();
+    let err = update(root, &file).err().unwrap();
+    assert!(err.to_string().contains(&format!("{refs} (existing)")), "{err}");
+    update_with(root, &file, None, Some(&[])).unwrap();
+    assert_eq!(read(root, refs), "Text\n");
+    assert_clean(root, &file);
+}
+
+#[test]
+fn a_rolled_back_change_keeps_its_advice() {
+    let tmp = repo();
+    write(tmp.path(), ".claude", "Mine\n");
+    let err = install_with(tmp.path(), &offline_catalog(), "rust-backend", true).err().unwrap();
+    assert!(err.to_string().contains(".claude"), "{err}");
+    assert!(help_of(err).contains("Move it"));
+    assert_eq!(read(tmp.path(), ".claude"), "Mine\n");
+}
+
 #[test]
 fn text_that_shows_conflict_markers_is_not_a_conflict() {
     let cat = offline_catalog();
