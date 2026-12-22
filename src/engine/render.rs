@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
-    GlobalRecipe, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
+    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, skill_base, specialist_name, stable_key,
     validate_component, validate_id, validate_recipe_value,
 };
@@ -558,6 +558,10 @@ fn compile_bundle(
     Ok(())
 }
 
+fn global_library_base(name: &str) -> String {
+    format!(".agent-env/library/skills/{name}")
+}
+
 pub fn compile_global(
     root: &Path,
     g: &GlobalRecipe,
@@ -585,12 +589,21 @@ pub fn compile_global(
             format!("{}\n", g.protocol)
         }
     } else {
-        [
-            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.",
-            "Load the `engineering-protocol` skill for general engineering/verification rules, and load the `architecture-rules` skill when designing or coding new modules/boundaries or performing code/architecture reviews.",
-            "",
-        ]
-        .join("\n")
+        let load = |name: &str| {
+            if g.skills.iter().any(|s| s.skill.name == name && s.library) {
+                format!(
+                    "use the repository's `{name}` skill if it has one, otherwise read ~/{}/SKILL.md",
+                    global_library_base(name)
+                )
+            } else {
+                format!("load the `{name}` skill")
+            }
+        };
+        format!(
+            "AgentEnv global setup. Follow the current repository's instructions and verification commands first.\nFor general engineering/verification rules, {}.\nWhen designing or coding new modules/boundaries or performing code/architecture reviews, {}.\n",
+            load("engineering-protocol"),
+            load("architecture-rules"),
+        )
     };
     if harnesses.contains("claude") {
         emit_text(&mut wanted, ".claude/CLAUDE.md".to_string(), &instructions, true, true)?;
@@ -622,10 +635,17 @@ pub fn compile_global(
         link_dirs.push(".gemini/antigravity-cli/skills");
     }
 
-    for s in &g.skills {
+    for GlobalSkill { skill: s, library } in &g.skills {
         let safe_name = validate_id(&s.name)?;
-        let base = format!(".agents/skills/{safe_name}");
+        let base = if *library {
+            global_library_base(&safe_name)
+        } else {
+            format!(".agents/skills/{safe_name}")
+        };
         compile_bundle(root, &mut wanted, prior, sources, &base, BundleSpec::Skill(s), true)?;
+        if *library {
+            continue;
+        }
         for dir in &link_dirs {
             let p = format!("{dir}/{}", s.name);
             let rel = posix_relative(posix_dirname(&p), &base);

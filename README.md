@@ -43,9 +43,11 @@ Then run `claude`, `codex`, or `agy` at the repo root as usual. A repo configure
 Add a skill or plugin to one repo (add `--local` to keep it personal and git-ignored), or install them for your whole machine:
 
 ```sh
-agent-env skill install owner/repo --skill name --source-path skills/name
+agent-env skill install svelte-5                    # From the built-in catalog
+agent-env skill install owner/repo --skill name     # From GitHub, or any Git URL, private ones too
+agent-env skill outdated                            # Then `skill update` to move to newer versions
 agent-env plugin install supabase@supabase-agent-skills --source supabase/agent-skills
-agent-env machine skill install owner/repo --skill name --source-path skills/name
+agent-env machine skill install owner/repo --skill name
 agent-env machine plugin install supabase@supabase-agent-skills --source supabase/agent-skills
 ```
 

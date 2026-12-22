@@ -9,7 +9,7 @@ use toml_edit::DocumentMut;
 
 use crate::engine::catalog::CATALOG_OVERLAY_PATH;
 use crate::engine::model::{
-    DEFAULT_HARNESSES, Catalog, GlobalRecipe, NativePlugin, active_harness_set, is_default_harnesses,
+    DEFAULT_HARNESSES, Catalog, GlobalRecipe, GlobalSkill, NativePlugin, active_harness_set, is_default_harnesses,
     normalize_harnesses, stable_key, validate_global_recipe,
 };
 use crate::engine::plugins::{
@@ -119,7 +119,11 @@ pub fn desired_global(catalog: &Catalog) -> Result<GlobalRecipe, ShellError> {
             .skills
             .get(s)
             .ok_or_else(|| ShellError::runtime(format!("Unknown global skill in catalog: {s}")))?;
-        skills.push(spec.clone());
+        skills.push(GlobalSkill {
+            skill: spec.clone(),
+            library: catalog.global.library.contains(s)
+                && !catalog.overlay.global_skills.contains(s),
+        });
     }
     Ok(GlobalRecipe {
         version: catalog.version.clone(),
