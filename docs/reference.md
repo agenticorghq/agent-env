@@ -96,7 +96,7 @@ In CI, set `GITHUB_TOKEN`, or configure a credential helper or SSH key as you wo
 
 Claude Code runs a personal skill from `~/.claude/skills/` instead of a repository skill with the same name. To keep the locked version in charge:
 
-- `machine apply` writes `architecture-rules` and `engineering-protocol`, which every profile also installs, to `~/.agent-env/library/skills/`. Your global instructions point there for repositories that have no version of their own. To have one listed as a personal skill anyway, run `agent-env machine skill install <name>`.
+- `machine apply` writes `architecture-rules` and `engineering-protocol`, which every profile also installs, to `~/.agent-env/library/skills/`. Your global instructions point there for repositories that have no version of their own. Cursor has no global instructions to point there, so on a machine with both Claude Code and Cursor, Cursor only sees the repository's version. To have one listed as a personal skill anyway, run `agent-env machine skill install <name>`. On a machine set up without Claude Code, both are ordinary skills in `~/.agents/skills/`.
 - For any other clash with different content, repository commands, including `apply --check`, print a warning unless you pass `-q`. `info --json` and `apply --check --json` list the skills under `shadowedSkills`.
 
 ### Native plugins
@@ -141,7 +141,7 @@ agent-env mcp remove playwright
 
 Both are opt-in: repositories and machines set up without `--harnesses` keep configuring Claude Code, Codex and Antigravity only. The first interactive `machine apply` asks, and preselects the agents it finds. `--harnesses all` selects all five. Older AgentEnv versions refuse a repository that uses these agents or MCP servers, so upgrade everyone first.
 
-- **Cursor** gets `.cursor/agents/` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` gives it the shared skills in `~/.agents/skills/` but no global instructions, because Cursor keeps those in its settings.
+- **Cursor** gets `.cursor/agents/` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` gives it the shared skills in `~/.agents/skills/` but no global instructions, because Cursor keeps those in its settings. Two skills are left out when Claude Code is set up too: see [Personal skills with the same name](#personal-skills-with-the-same-name).
 - **Copilot** gets `.github/agents/*.agent.md` personas and reads `AGENTS.md` and `.agents/skills/` directly. `machine apply` adds a marked block to `~/.copilot/copilot-instructions.md`.
 - Neither supports repo-scoped plugins through AgentEnv.
 

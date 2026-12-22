@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::engine::catalog::replace_overlay_skills;
+use crate::engine::catalog::{preview_overlay_skills, replace_overlay_skills};
 use crate::engine::git_source::{
     is_revision, parse_source_request, resolve_ref, split_tree, validate_ref,
 };
@@ -785,6 +785,11 @@ pub fn plan_machine_updates(
         out.rows.push(row);
     }
     Ok(out)
+}
+
+/// The catalog with planned machine updates, to check that they can be applied before saving them.
+pub fn preview_machine_updates(root: &Path, specs: &[Skill]) -> Result<Catalog, ShellError> {
+    preview_overlay_skills(root, &built_in_catalog(), specs)
 }
 
 /// Save planned machine updates; the caller then reconciles the returned catalog.

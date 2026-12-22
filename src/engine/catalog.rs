@@ -1398,6 +1398,19 @@ pub fn add_global_catalog_skill(
     mutate_overlay(root, base, |overlay| declare_global_skill(overlay, &name), false)
 }
 
+/// The catalog that `replace_overlay_skills` would produce, without saving it.
+pub fn preview_overlay_skills(
+    root: &Path,
+    base: &Catalog,
+    specs: &[Skill],
+) -> Result<Catalog, ShellError> {
+    let mut overlay = read_catalog_overlay(root)?
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_else(empty_overlay_map);
+    put_skills(&mut overlay, specs)?;
+    merge_catalog(base, prune_overlay(&overlay).as_ref())
+}
+
 /// Replace skill definitions that the overlay already holds.
 pub fn replace_overlay_skills(
     root: &Path,

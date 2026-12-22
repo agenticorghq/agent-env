@@ -19,7 +19,8 @@ use crate::engine::model::{
     validate_id, validate_plugin, validate_revision, validate_source,
 };
 use crate::engine::skills::{
-    ResolvedSkill, Retarget, plan_machine_updates, resolve_skill_request, save_machine_updates,
+    ResolvedSkill, Retarget, plan_machine_updates, preview_machine_updates, resolve_skill_request,
+    save_machine_updates,
 };
 use crate::engine::sources::{Sources, head};
 use crate::engine::updater::{
@@ -773,6 +774,11 @@ pub fn run(ctx: &mut ExecutionContext, args: &MachineArgs) -> Result<(), CliErro
                     ctx.write_json(&json!({ "dryRun": dry_run, "skills": plan.rows }))?;
                 }
                 print_moves(ctx, &plan.rows)?;
+                if !plan.specs.is_empty() {
+                    // Fail before saving, or `outdated` would call an update that never arrived current.
+                    let preview = preview_machine_updates(&root, &plan.specs)?;
+                    global_apply(&root, &preview, *no_tools || *dry_run, false, true, &mut sources)?;
+                }
                 if plan.specs.is_empty() {
                     ctx.note("No machine skill updates to apply.");
                 } else if *dry_run {

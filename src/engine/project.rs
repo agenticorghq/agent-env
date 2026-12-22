@@ -334,10 +334,12 @@ pub fn resolve_recipe(
                     None
                 };
 
+                let kept_plugins = kept_profile_plugins(catalog, m, prior_m, &prior_recipe)?;
+                let locked: BTreeSet<String> = kept_plugins.iter().map(plugin_key).collect();
                 let mut plugin_map: BTreeMap<String, NativePlugin> = BTreeMap::new();
                 let mut plugin_order: Vec<String> = Vec::new();
                 let mut add_plugin = |spec: &NativePlugin, label: &str| -> Result<(), ShellError> {
-                    let k = format!("{}:{}", spec.agent, spec.id);
+                    let k = plugin_key(spec);
                     if let Some(existing) = plugin_map.get(&k) {
                         if stable_key(existing)? != stable_key(spec)? {
                             return Err(ShellError::runtime(format!(
@@ -351,31 +353,12 @@ pub fn resolve_recipe(
                     Ok(())
                 };
 
-                let prior_manifest_keys: BTreeSet<String> = prior_m
-                    .plugins
-                    .iter()
-                    .map(|p| format!("{}:{}", p.agent, p.id))
-                    .collect();
-
-                for s in &preserved_scopes {
-                    let all_known = s.profiles.iter().all(|n| catalog.profiles.contains_key(n));
-                    if all_known {
-                        for pl in &expand(catalog, &s.profiles)?.plugins {
-                            if let Some(spec) = catalog.plugins.get(pl) {
-                                add_plugin(spec, "Profile")?;
-                            }
-                        }
-                    } else {
-                        for p in &prior_recipe.plugins {
-                            let pk = format!("{}:{}", p.agent, p.id);
-                            if !prior_manifest_keys.contains(&pk) {
-                                add_plugin(p, "Locked profile")?;
-                            }
-                        }
-                    }
+                for p in &kept_plugins {
+                    add_plugin(p, "Locked profile")?;
                 }
                 if let Some(ref fc) = fresh_changed {
-                    for p in &fc.plugins {
+                    // Only a refresh moves a plugin that is already locked.
+                    for p in fc.plugins.iter().filter(|p| !locked.contains(&plugin_key(p))) {
                         add_plugin(p, "Profile")?;
                     }
                 }
@@ -426,6 +409,58 @@ pub fn resolve_recipe(
         recipe.skill_layout = kept_layout(&prior, &recipe.scopes);
     }
     Ok(recipe)
+}
+
+fn plugin_key(p: &NativePlugin) -> String {
+    format!("{}:{}", p.agent, p.id)
+}
+
+/// Plugins that profiles brought in before this change and that still belong, as they are locked.
+/// The active catalog may define these profiles differently, or not at all, so it only decides
+/// which plugins go with a removed profile and which ones a newly enabled agent needs.
+fn kept_profile_plugins(
+    catalog: &Catalog,
+    m: &Manifest,
+    prior_m: &Manifest,
+    prior: &Recipe,
+) -> Result<Vec<NativePlugin>, ShellError> {
+    let names = |m: &Manifest| -> BTreeSet<String> { m.components.values().flatten().cloned().collect() };
+    let remaining = names(m);
+    let removed: BTreeSet<String> = names(prior_m).difference(&remaining).cloned().collect();
+    // `None` when the active catalog does not have all of these profiles.
+    let provided = |profiles: &BTreeSet<String>| -> Result<Option<Vec<NativePlugin>>, ShellError> {
+        if !profiles.iter().all(|n| catalog.profiles.contains_key(n)) {
+            return Ok(None);
+        }
+        let used = expand(catalog, &profiles.iter().cloned().collect::<Vec<_>>())?;
+        Ok(Some(used.plugins.iter().filter_map(|n| catalog.plugins.get(n)).cloned().collect()))
+    };
+    let still_used = provided(&remaining)?;
+    let gone = provided(&removed)?;
+    let has = |list: &[NativePlugin], key: &str| list.iter().any(|p| plugin_key(p) == key);
+    let declared: BTreeSet<String> = prior_m.plugins.iter().map(plugin_key).collect();
+    let belongs = |p: &&NativePlugin| {
+        let key = plugin_key(p);
+        if still_used.as_ref().is_some_and(|used| has(used, &key)) {
+            return true;
+        }
+        if declared.contains(&key) {
+            return false;
+        }
+        match (&still_used, &gone) {
+            (Some(_), Some(gone)) => !has(gone, &key),
+            // Nothing says whose plugin this is: assume the removed profile's only if the catalog
+            // knows every profile that stays.
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    };
+    let mut kept: Vec<NativePlugin> = prior.plugins.iter().filter(belongs).cloned().collect();
+
+    // The lock leaves out plugins for agents that were not enabled.
+    let had = active_harness_set(prior.harnesses.as_deref());
+    kept.extend(still_used.into_iter().flatten().filter(|p| !had.contains(&p.agent)));
+    Ok(kept)
 }
 
 /// Only a refresh changes where an existing monorepo keeps its skills.

@@ -121,7 +121,10 @@ pub fn desired_global(catalog: &Catalog) -> Result<GlobalRecipe, ShellError> {
             .ok_or_else(|| ShellError::runtime(format!("Unknown global skill in catalog: {s}")))?;
         skills.push(GlobalSkill {
             skill: spec.clone(),
-            library: catalog.global.library.contains(s)
+            // Only Claude Code prefers a personal skill, and Cursor has no global instructions
+            // that could point to the library.
+            library: enabled.contains("claude")
+                && catalog.global.library.contains(s)
                 && !catalog.overlay.global_skills.contains(s),
         });
     }

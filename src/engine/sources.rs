@@ -600,9 +600,10 @@ impl Sources {
             );
             if let Some(yaml) = result.get("agents/openai.yaml").cloned() {
                 if CODEX_DEPS_RE.is_match(&String::from_utf8_lossy(&yaml.data)) {
-                    return Err(ShellError::runtime(
-                        "Manual skill has unsupported Codex dependencies",
-                    ));
+                    return Err(ShellError::runtime(format!(
+                        "Manual skill has unsupported Codex dependencies: {}",
+                        spec.name
+                    )));
                 }
                 if result.contains_key("agents/openai.upstream.yaml.txt") {
                     return Err(ShellError::runtime(

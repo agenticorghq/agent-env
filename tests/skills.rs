@@ -521,3 +521,33 @@ fn machine_skills_install_and_update_from_git() {
         .code(2);
     assert_eq!(fs::read_to_string(w.home().join(".agent-env/catalog.json")).unwrap(), before);
 }
+
+#[test]
+fn a_machine_update_that_cannot_be_applied_is_not_saved() {
+    let w = World::new();
+    seed_machine_with_only(&w, "stub");
+    let saved = || fs::read_to_string(w.home().join(".agent-env/catalog.json")).unwrap();
+    let file = w.home().join(".agents/skills/alpha/SKILL.md");
+    w.commit("pack", &[("skills/alpha/SKILL.md", &skill_md("alpha", "one"))]);
+    w.run(&["machine", "skill", "install", PACK, "--manual", "--no-tools"]).success();
+    let before = saved();
+
+    // An edit in the way.
+    w.commit("pack", &[("skills/alpha/SKILL.md", &skill_md("alpha", "two"))]);
+    let installed = fs::read_to_string(&file).unwrap();
+    fs::write(&file, "edited").unwrap();
+    w.run(&["machine", "skill", "update", "--no-tools"]).failure();
+    assert_eq!(saved(), before);
+    fs::write(&file, installed).unwrap();
+    w.run(&["machine", "skill", "outdated", "--check"]).code(1);
+    w.run(&["machine", "skill", "update", "--no-tools"]).success();
+    assert!(fs::read_to_string(&file).unwrap().contains("two"));
+
+    // Content that this policy does not allow.
+    let before = saved();
+    w.commit("pack", &[("skills/alpha/agents/openai.yaml", "dependencies:\n  tools: []\n")]);
+    w.run(&["machine", "skill", "update", "--dry-run", "--no-tools"]).failure();
+    w.run(&["machine", "skill", "update", "--no-tools"]).failure().stderr(contains("alpha"));
+    assert_eq!(saved(), before);
+    w.run(&["machine", "apply", "--no-refresh", "--no-tools"]).success();
+}
