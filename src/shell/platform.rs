@@ -1,15 +1,18 @@
 //! The few file and process operations that differ between Unix and Windows.
 //!
 //! On Unix this re-exports the standard extension traits. On Windows it offers the same names, so
-//! callers need no conditional code. Windows has no Unix permission bits: files read as `0o644`,
-//! requested modes are ignored, and comparisons that involve the executable bit must go through
-//! [`HAS_MODES`].
+//! callers need no conditional code. Windows has no Unix permission bits: files read as `0o644` and
+//! requested modes are ignored.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const HAS_MODES: bool = cfg!(unix);
+/// Whether files on disk look exactly as they were committed. On Windows they do not: there is no
+/// executable bit, and Git for Windows turns LF into CRLF by default. Comparisons with a lock or a
+/// source must allow for both; comparisons of a file with itself must not.
+pub const EXACT_CHECKOUT: bool = cfg!(unix);
 pub const PATH_LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
 
 #[cfg(unix)]
@@ -25,12 +28,11 @@ pub use windows::*;
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     let full = fs::canonicalize(path)?;
     #[cfg(windows)]
-    if let Some(plain) = full
-        .to_str()
-        .and_then(|s| s.strip_prefix(r"\\?\"))
-        .filter(|s| !s.starts_with("UNC"))
-    {
-        return Ok(PathBuf::from(plain));
+    if let Some(verbatim) = full.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return Ok(match verbatim.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(verbatim),
+        });
     }
     Ok(full)
 }
@@ -63,18 +65,13 @@ pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// Git for Windows checks text files out with CRLF by default, while locks describe LF content.
-/// Returns the text with LF on Windows; binary files and other systems are left alone.
-pub fn normalize_checkout(bytes: Vec<u8>) -> Vec<u8> {
-    if !cfg!(windows) {
-        return bytes;
-    }
-    match String::from_utf8(bytes) {
+/// The text with LF line endings, or the same bytes if this is a binary file.
+pub fn to_lf(bytes: &[u8]) -> Cow<'_, [u8]> {
+    match std::str::from_utf8(bytes) {
         Ok(text) if text.contains("\r\n") && !text.contains('\0') => {
-            text.replace("\r\n", "\n").into_bytes()
+            Cow::Owned(text.replace("\r\n", "\n").into_bytes())
         }
-        Ok(text) => text.into_bytes(),
-        Err(e) => e.into_bytes(),
+        _ => Cow::Borrowed(bytes),
     }
 }
 
@@ -185,8 +182,21 @@ mod windows {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_text_is_converted_to_lf() {
+        assert_eq!(&*to_lf(b"a\r\nb\r\n"), b"a\nb\n");
+        for unchanged in [&b"a\n"[..], b"\0\r\n", b"\xff\r\n"] {
+            assert_eq!(&*to_lf(unchanged), unchanged);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
 
     #[test]
@@ -208,14 +218,6 @@ mod tests {
         remove_file_or_link(&link).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(tmp.path().join("b/file").is_file());
-    }
-
-    #[test]
-    fn checkouts_are_compared_with_lf_unless_binary() {
-        assert_eq!(normalize_checkout(b"a\r\nb\r\n".to_vec()), b"a\nb\n");
-        for binary in [&b"\0\r\n"[..], &b"\xff\r\n"[..]] {
-            assert_eq!(normalize_checkout(binary.to_vec()), binary);
-        }
     }
 
     #[test]

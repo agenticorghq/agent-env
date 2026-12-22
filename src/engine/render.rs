@@ -14,7 +14,7 @@ use crate::engine::model::{
     validate_component, validate_id, validate_recipe_value,
 };
 use crate::engine::sources::Sources;
-use crate::shell::platform::HAS_MODES;
+use crate::shell::platform::{EXACT_CHECKOUT, to_lf};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, fingerprint, link_snap, lstat, parse_json_file,
@@ -301,6 +301,24 @@ fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
     }))
 }
 
+/// Undoes what a checkout on Windows changes: the file with the line endings and executable bit it
+/// was recorded with, if that explains the recorded hash, and otherwise the file as it is.
+fn recorded_form(entry: SnapshotEntry, hash: &str) -> Result<SnapshotEntry, ShellError> {
+    if !matches!(entry, SnapshotEntry::File { .. }) {
+        return Ok(entry);
+    }
+    let raw = snap_content_bytes(&entry)?;
+    for data in [&raw[..], &to_lf(&raw)] {
+        for mode in [0o644, 0o755] {
+            let candidate = file_snap(data, mode);
+            if receipt_fingerprint(&candidate).as_deref() == Some(hash) {
+                return Ok(candidate.unwrap());
+            }
+        }
+    }
+    Ok(entry)
+}
+
 pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String>, ShellError> {
     let snap = snapshot(root, p)?;
     if r.kind == MCP_RECEIPT_KIND {
@@ -316,20 +334,15 @@ pub fn receipt_actual(root: &Path, p: &str, r: &Receipt) -> Result<Option<String
             )));
         }
         let text = snap_text(&Some(entry))?;
-        return Ok(block_range(&text)?.map(|b| sha256_hex(b.raw.as_bytes())));
-    }
-    if !HAS_MODES
-        && let SnapshotEntry::File { data, .. } = &entry
-    {
-        // The executable bit cannot be read here, so accept the recorded one.
-        let executable = receipt_fingerprint(&Some(SnapshotEntry::File {
-            data: data.clone(),
-            mode: 0o755,
+        return Ok(block_range(&text)?.map(|b| {
+            let hash = sha256_hex(b.raw.as_bytes());
+            if EXACT_CHECKOUT || hash == r.hash {
+                return hash;
+            }
+            sha256_hex(&to_lf(b.raw.as_bytes()))
         }));
-        if executable.as_deref() == Some(r.hash.as_str()) {
-            return Ok(executable);
-        }
     }
+    let entry = if EXACT_CHECKOUT { entry } else { recorded_form(entry, &r.hash)? };
     Ok(receipt_fingerprint(&Some(entry)))
 }
 
@@ -510,9 +523,12 @@ fn compile_bundle(
             }
         }
         if all_match {
-            for (p, _) in old {
-                let snap = snapshot(root, p)?
+            for (p, r) in old {
+                let mut snap = snapshot(root, p)?
                     .ok_or_else(|| ShellError::runtime(format!("Missing cached bundle file: {p}")))?;
+                if !EXACT_CHECKOUT {
+                    snap = recorded_form(snap, &r.hash)?;
+                }
                 add_wanted(
                     wanted,
                     p.clone(),
@@ -1140,14 +1156,18 @@ pub fn reconcile(
                 Some(w) => Some(snap_text(&Some(w.value.clone()))?),
                 None => None,
             };
-            if let Some(ref b) = existing_block {
-                if previous.is_none() && next.as_deref() != Some(b.raw) {
+            let unchanged = existing_block.as_ref().is_some_and(|b| {
+                let same = |raw: &[u8]| next.as_ref().is_some_and(|n| n.as_bytes() == raw);
+                same(b.raw.as_bytes()) || (!EXACT_CHECKOUT && same(&to_lf(b.raw.as_bytes())))
+            });
+            if existing_block.is_some() {
+                if previous.is_none() && !unchanged {
                     return Err(ShellError::runtime(format!(
                         "Unmanaged AgentEnv instruction block: {p}"
                     )));
                 }
                 if let Some(prev) = previous
-                    && !prev.owned && next.is_some() && next.as_deref() != Some(b.raw) {
+                    && !prev.owned && next.is_some() && !unchanged {
                         return Err(ShellError::runtime(format!(
                             "Unowned instruction block conflict: {p}"
                         )));
@@ -1156,7 +1176,9 @@ pub fn reconcile(
 
             let mut result_text = original.clone();
             if let Some(ref next_str) = next {
-                result_text = if let Some(ref b) = existing_block {
+                result_text = if unchanged {
+                    original.clone()
+                } else if let Some(ref b) = existing_block {
                     format!("{}{}{}", &original[..b.start], next_str, &original[b.stop..])
                 } else {
                     let nl1 = if !original.is_empty() && !original.ends_with('\n') {
@@ -1207,11 +1229,14 @@ pub fn reconcile(
 
         if let Some(w) = wanted {
             let wanted_snap = Some(w.value.clone());
-            let identical = if HAS_MODES {
-                receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap)
-            } else {
-                same_snap(&before, &wanted_snap)
+            let wanted_hash = receipt_fingerprint(&wanted_snap).unwrap();
+            let before_hash = match &before {
+                Some(b) if !EXACT_CHECKOUT => {
+                    receipt_fingerprint(&Some(recorded_form(b.clone(), &wanted_hash)?))
+                }
+                _ => receipt_fingerprint(&before),
             };
+            let identical = before_hash.as_deref() == Some(wanted_hash.as_str());
             if before.is_some() && !previous.is_some_and(|prev| prev.owned) && !identical {
                 return Err(ShellError::runtime(format!(
                     "Unmanaged file/link collision: {p}"
@@ -1225,7 +1250,7 @@ pub fn reconcile(
             records.insert(
                 p.clone(),
                 Receipt {
-                    hash: receipt_fingerprint(&wanted_snap).unwrap(),
+                    hash: wanted_hash,
                     kind: kind.to_string(),
                     owned,
                     bundle: w.bundle.clone(),
@@ -1287,4 +1312,28 @@ pub fn reconcile(
 
 pub fn snap_content_bytes(entry: &SnapshotEntry) -> Result<Vec<u8>, ShellError> {
     snap_bytes(&Some(entry.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_form_undoes_a_windows_checkout_but_not_an_edit() {
+        let snap = |data: &[u8], mode| file_snap(data, mode).unwrap();
+        for recorded in [
+            snap(b"#!/bin/sh\nrun\n", 0o755),
+            snap(b"text\n", 0o644),
+            snap(b"@echo off\r\n", 0o644),
+        ] {
+            let hash = receipt_fingerprint(&Some(recorded.clone())).unwrap();
+            let text = String::from_utf8(snap_content_bytes(&recorded).unwrap()).unwrap();
+            let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            for on_disk in [snap(text.as_bytes(), 0o644), snap(crlf.as_bytes(), 0o644)] {
+                assert_eq!(recorded_form(on_disk, &hash).unwrap(), recorded);
+            }
+            let edited = snap(format!("{text}edit").as_bytes(), 0o644);
+            assert_eq!(recorded_form(edited.clone(), &hash).unwrap(), edited);
+        }
+    }
 }

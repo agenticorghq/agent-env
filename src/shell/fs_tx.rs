@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::error::ShellError;
 use super::platform::{
-    DirBuilderExt, HAS_MODES, OpenOptionsExt, PermissionsExt, canonicalize, link_target,
-    normalize_checkout, pid_alive, remove_file_or_link, rename_over, set_mode, symlink,
+    DirBuilderExt, EXACT_CHECKOUT, OpenOptionsExt, PermissionsExt, canonicalize, link_target,
+    pid_alive, remove_file_or_link, rename_over, set_mode, symlink,
 };
 
 const MAX_BACKUPS: usize = 20;
@@ -144,6 +144,7 @@ pub fn validate_relative(v: &str, allow_dot: bool) -> Result<(), ShellError> {
     let ok = !v.is_empty()
         && !v.starts_with('/')
         && !v.contains('\\')
+        && !(cfg!(windows) && v.contains(':'))
         && !v.bytes().any(|b| b <= 0x1f || b == 0x7f)
         && v.split('/')
             .all(|s| !s.is_empty() && s != "." && s != ".." && s != ".git");
@@ -256,7 +257,7 @@ pub fn snapshot(root: &Path, rel: &str) -> Result<Snapshot, ShellError> {
             p.display()
         )));
     }
-    let bytes = normalize_checkout(fs::read(&p)?);
+    let bytes = fs::read(&p)?;
     Ok(Some(SnapshotEntry::File {
         data: b64_encode(&bytes),
         mode: st.permissions().mode() & 0o777,
@@ -284,7 +285,7 @@ fn without_mode(s: &Snapshot) -> Snapshot {
 }
 
 pub fn same_snap(a: &Snapshot, b: &Snapshot) -> bool {
-    if HAS_MODES {
+    if EXACT_CHECKOUT {
         fingerprint(a) == fingerprint(b)
     } else {
         without_mode(a) == without_mode(b)

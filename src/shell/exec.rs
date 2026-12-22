@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::error::ShellError;
-use super::platform::{ExitStatusExt, HAS_MODES, PATH_LIST_SEPARATOR, PermissionsExt};
+use super::platform::{ExitStatusExt, EXACT_CHECKOUT, PATH_LIST_SEPARATOR, PermissionsExt};
 
 pub fn sanitize_path_env(raw_path: Option<&str>) -> String {
     raw_path
@@ -30,7 +30,7 @@ fn is_path(name: &str) -> bool {
 
 fn is_executable_file(path: &Path) -> bool {
     match fs::metadata(path) {
-        Ok(meta) => meta.is_file() && (!HAS_MODES || meta.permissions().mode() & 0o111 != 0),
+        Ok(meta) => meta.is_file() && (!EXACT_CHECKOUT || meta.permissions().mode() & 0o111 != 0),
         Err(_) => false,
     }
 }

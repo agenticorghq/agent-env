@@ -317,7 +317,7 @@ There is a native x64 build. It needs [Git for Windows](https://git-scm.com/down
 - To update, run `install.ps1` again. `machine apply` does not update the executable, and `machine rollback` has nothing to restore.
 - `machine apply` skips machine tools and the Cargo config, as with `--no-tools`, because the tools come from Homebrew.
 - Files that Git checked out with CRLF line endings count as unchanged. AgentEnv writes LF.
-- Windows has no executable bit, so AgentEnv cannot notice when only that changed.
+- Windows has no executable bit, so AgentEnv cannot notice when only that changed. If you add a skill that contains executable scripts from Windows, run `git update-index --chmod=+x <file>` on each script before you commit. Otherwise macOS, Linux and the CI check report those files as modified. Adding such skills from macOS or Linux avoids this.
 - Personal files are not made private with permissions; they rely on your user profile's own access rules.
 - Shell completion is not available for PowerShell.
 - The binary is not signed, so SmartScreen may warn if you download it with a browser.
