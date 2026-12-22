@@ -1721,3 +1721,19 @@ pub fn inspect_project(
         configured: cur.has_shared || cur.has_local,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_skill_comparison_follows_checkout_line_endings() {
+        let files = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("SKILL.md"), text).unwrap();
+            installed_skill_files(dir.path()).unwrap()
+        };
+        assert_eq!(files("a\r\nb\r\n") == files("a\nb\n"), !EXACT_CHECKOUT);
+        assert_ne!(files("a\n"), files("b\n"));
+    }
+}
