@@ -536,6 +536,7 @@ fn merge_scope(
         },
     )?;
 
+    let is_declared = |name: &str| declared.iter().any(|d| d.name == name);
     let in_catalog = |list: Vec<String>, except: &[String]| -> Vec<String> {
         list.into_iter()
             .filter(|p| !except.contains(p) && catalog.profiles.contains_key(p))
@@ -555,7 +556,12 @@ fn merge_scope(
         let brought = expand(catalog, &needing)?;
         for skill in side.skills.iter().filter(|s| brought.skills.contains(&s.name)) {
             if !scope.skills.iter().any(|s| s.name == skill.name) {
-                scope.skills.push(skill.clone());
+                let mut skill = skill.clone();
+                // It may have been loaded as a declaration said that is gone now.
+                if !is_declared(&skill.name) && let Some(spec) = catalog.skills.get(&skill.name) {
+                    skill.policy = spec.policy.clone();
+                }
+                scope.skills.push(skill);
             }
             if let (Some(merged), Some(own)) = (&mut scope.profile_skills, &side.profile_skills)
                 && let Some(policy) = own.get(&skill.name)
@@ -571,11 +577,13 @@ fn merge_scope(
     }
 
     // Each branch may have dropped one of two things that provided the same skill.
-    let is_declared = |name: &str| declared.iter().any(|d| d.name == name);
     if profiles.is_empty() {
         scope.skills.retain(|s| is_declared(&s.name));
     } else if let Some(provided) = &scope.profile_skills {
         scope.skills.retain(|s| provided.contains_key(&s.name) || is_declared(&s.name));
+        for skill in scope.skills.iter_mut().filter(|s| !is_declared(&s.name)) {
+            skill.policy = provided[&skill.name].clone();
+        }
     }
 
     // Both branches still had a skill or persona whose two profiles they dropped one each.

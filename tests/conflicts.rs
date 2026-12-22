@@ -2201,3 +2201,36 @@ fn notes_in_a_local_only_skill_are_left_alone() {
     cli(home.path(), root, &["apply", "--no-hooks", "--overwrite"]).success();
     assert_eq!(read(&base, "notes.md"), "Private\n");
 }
+
+#[test]
+fn rebuild_lock_loads_a_skill_as_its_profile_says_once_its_declaration_is_gone() {
+    let add: &[&str] = &["profile", "install", "pa"];
+    let remove: &[&str] = &["skill", "remove", "sa"];
+    // In the second case, each branch also drops another profile.
+    for (theirs, ours) in [
+        (vec![add], vec![remove]),
+        (vec![remove], vec![add]),
+        (vec![add, &["profile", "remove", "pc"]], vec![remove, &["profile", "remove", "pd"]]),
+    ] {
+        let home = TempDir::new().unwrap();
+        let tmp = repo();
+        let root = tmp.path();
+        let skills = [("a", "A"), ("c", "C"), ("d", "D"), ("e", "E")];
+        machine_catalog_with(
+            home.path(),
+            &skills,
+            &[("a", vec!["a"]), ("c", vec!["c"]), ("d", vec!["a", "d"]), ("e", vec!["e"])],
+        );
+        cli(home.path(), root, &["skill", "install", "sa", "--manual", "--no-hooks"]).success();
+        for profile in ["pc", "pd", "pe"] {
+            if profile != "pd" || theirs.len() > 1 {
+                cli(home.path(), root, &["profile", "install", profile, "--no-hooks"]).success();
+            }
+        }
+        merge_after(home.path(), root, &theirs, &ours);
+        cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"]).success();
+        let text = read(root, ".agents/skills/sa/SKILL.md");
+        assert!(!text.contains("disable-model-invocation"), "{text}");
+        cli(home.path(), root, &["apply", "--check"]).success();
+    }
+}

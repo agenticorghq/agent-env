@@ -468,10 +468,33 @@ fn a_component_that_stops_sharing_a_kept_file_is_named() {
     let out = apply_project(root, &cat, opts, &mut Sources::default()).unwrap();
     let own = format!("apps/web/{file}");
     assert!(out.warning.unwrap().contains(&format!("{file} -> {own}")));
-    // The advice works.
+    // The advice works, and is not given again.
     fs::copy(root.join(file), root.join(&own)).unwrap();
     let opts = ApplyProjectOptions { resolution: resolution(root, Some(&[&own]), None), ..Default::default() };
     let out = apply_project(root, &cat, opts, &mut Sources::default()).unwrap();
     assert!(out.warning.is_none());
     assert!(check_project(root, &cat, false).unwrap().clean);
+}
+
+#[test]
+fn a_component_that_brings_its_own_kept_file_is_not_told_to_copy_one() {
+    let tmp = repo(&["apps/web"]);
+    let root = tmp.path();
+    let mut cat = inline_catalog();
+    install(root, &cat, "svelte", ".");
+    install(root, &cat, "svelte", "apps/web");
+    let file = ".agents/skills/svelte-5/SKILL.md";
+    let own = format!("apps/web/{file}");
+    fs::write(root.join(file), "Mine.\n").unwrap();
+    fs::create_dir_all(root.join(&own).parent().unwrap()).unwrap();
+    fs::write(root.join(&own), "Web.\n").unwrap();
+    edit_skill(&mut cat, "svelte-5");
+    let opts = ApplyProjectOptions {
+        resolution: resolution(root, Some(&[]), None),
+        refresh_shared: vec![("apps/web".to_string(), "svelte-5".to_string())],
+        ..Default::default()
+    };
+    let out = apply_project(root, &cat, opts, &mut Sources::default()).unwrap();
+    assert_eq!(out.warning, None);
+    assert_eq!(fs::read_to_string(root.join(&own)).unwrap(), "Web.\n");
 }

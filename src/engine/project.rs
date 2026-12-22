@@ -829,13 +829,16 @@ fn check_kept_homes(
             if !rest.is_empty() && !rest.starts_with('/') {
                 continue;
             }
-            let to: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
-            let line = format!("{path} -> {}", to.join(" and "));
+            let mut to: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
             if used.contains(old) {
-                shared.push(line);
+                // Where the user keeps a file as well, there is nothing to copy.
+                to.retain(|target| !kept.contains(target));
+                if !to.is_empty() {
+                    shared.push(format!("{path} -> {}", to.join(" and ")));
+                }
                 continue;
             }
-            leaving.push(line);
+            leaving.push(format!("{path} -> {}", to.join(" and ")));
             for target in to {
                 let taken = kept.contains(&target)
                     || matches!(on_disk(root, &target)?, OnDisk::Directory | OnDisk::Entry(Some(_)));
