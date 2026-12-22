@@ -4,7 +4,7 @@ AgentEnv gives your coding agents the same setup in every repository. It install
 
 Each agent reads its own files in its own format, so people copy these between projects and the copies drift apart. With AgentEnv you name a stack profile (like `rust-backend`, `svelte`, or `react-native`) for a repository or for each part of a monorepo, and it writes the files each agent expects.
 
-- **For you:** one command per repository and one per machine, with a safe way to undo.
+- **For you:** one command per repository and one per machine. Files you wrote are never overwritten.
 - **For a team:** commit the setup, and everyone who clones the repository gets the same one. A [CI check](#5-check-it-in-ci) catches drift.
 - **For an organization:** use the same standards across repositories with different stacks.
 
@@ -95,11 +95,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: agenticorghq/agent-env@main
-        with:
-          version: v0.2.0
 ```
 
-`version` is the AgentEnv release to run; leave it out for the latest one. See the [reference](docs/reference.md#ci-check) for pinning.
+This runs the latest release. See the [reference](docs/reference.md#ci-check) to pin a version.
 
 ## Docs
 

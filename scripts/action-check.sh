@@ -51,7 +51,16 @@ chmod 755 "$tmp/$name"
 "$tmp/$name" version
 
 code=0
-"$tmp/$name" apply --check || code=$?
+"$tmp/$name" apply --check >"$tmp/result" || code=$?
+cat "$tmp/result"
+# Native plugins are verified against receipts that stay on each person's machine, so a fresh
+# checkout always reports them as pending. Only file drift is meaningful here.
+pending='[native receipt/config pending] '
+if [ "$code" -eq 1 ] && grep -qF "$pending" "$tmp/result" &&
+  ! grep '^\[' "$tmp/result" | grep -vqF "$pending"; then
+  echo "::notice title=AgentEnv::Agent files match. Native plugins cannot be verified on a CI runner and were skipped."
+  code=0
+fi
 case "$code" in
   0) ;;
   1) echo "::error title=AgentEnv drift::Agent files do not match .agents/env.lock.json. Restore edited files, or run 'agent-env apply' and commit the result. The log lists the files." ;;

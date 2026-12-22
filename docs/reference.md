@@ -214,7 +214,7 @@ repo/
 
 ## CI check
 
-`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited, is missing, or no longer matches `.agents/env.json`, and the log lists the files.
+`agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited, is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.
 
 | Input | Default | Meaning |
 | --- | --- | --- |

@@ -4,7 +4,9 @@ on:
     branches: [main]
     paths: &paths
       - action.yml
+      - install.sh
       - scripts/action-check.sh
+      - scripts/update-homebrew.ts
       - Formula/**
       - .github/workflows/packaging.yml
   pull_request:
@@ -30,8 +32,23 @@ jobs:
           command -v brew >/dev/null || eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap agenticorghq/agent-env "$PWD"
           brew install agenticorghq/agent-env/agent-env
-          brew style agenticorghq/agent-env
+          brew style agenticorghq/agent-env/agent-env
           brew test agenticorghq/agent-env/agent-env
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.16.0'
+      - name: Require the formula to match its generator
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(sed -n 's/^  version "\(.*\)"$/\1/p' Formula/agent-env.rb)"
+          sums="$(mktemp -d)"
+          for target in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            curl -fsSL --retry 3 -o "$sums/agent-env-$target.sha256" \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/agent-env-$target.sha256"
+          done
+          node --experimental-strip-types scripts/update-homebrew.ts "$tag" "$sums"
+          git diff --exit-code -- Formula
   check-action:
     strategy:
       fail-fast: false
@@ -68,12 +85,3 @@ jobs:
         env:
           OUTCOME: ${{ steps.drift.outcome }}
         run: test "$OUTCOME" = failure
-      - name: TEMP remote reference
-        continue-on-error: true
-        id: remote
-        uses: agenticorghq/agent-env@claude/project-thread-pplqxk
-        with:
-          working-directory: fixture
-      - name: TEMP show remote outcome
-        shell: bash
-        run: 'echo "remote outcome: ${{ steps.remote.outcome }}"'
