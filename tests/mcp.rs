@@ -545,8 +545,9 @@ fn machine_setup_adds_copilot_instructions_next_to_yours() {
     catalog.global.harnesses = Some(list("cursor,copilot"));
     global_apply(home.path(), &catalog, true, false, false, &mut sources).unwrap();
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.starts_with("My rules\n") && text.contains("engineering-protocol"));
-    assert!(home.path().join(".agents/skills/engineering-protocol/SKILL.md").exists());
+    let protocol = ".agent-env/library/skills/engineering-protocol/SKILL.md";
+    assert!(text.starts_with("My rules\n") && text.contains(protocol), "{text}");
+    assert!(home.path().join(protocol).exists());
     assert!(!home.path().join(".claude").exists());
 
     catalog.global.harnesses = Some(list("cursor"));
