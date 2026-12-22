@@ -12,7 +12,7 @@ Detailed command reference, runtime catalog overlay format, filesystem layout, r
   - `--no-refresh` — skip checking GitHub for a newer binary
   - `--no-tools` — skip Homebrew tool install and Cargo config setup (recommended on Linux without Homebrew; `machine apply --check` honors `--no-tools` automatically)
   - `--upgrade-tools` — upgrade owned Homebrew tools and re-run native setup
-  - `agent-env machine rollback` — restore the previous verified executable (`~/.local/bin/agent-env.previous`)
+  - `agent-env machine rollback` — restore the previous verified executable (`~/.local/bin/agent-env.previous`); see [the limits for v0.2.0](#installing-and-updating-skills)
 
 ---
 
@@ -67,8 +67,14 @@ All of these take `--path <dir>` for a component and `--local` for personal, git
 - **What is saved.** `.agents/env.json` records the repository, folder and exact commit. It also records `ref`, the branch or tag to follow. Without `ref`, updates follow the default branch. A skill installed with `--revision` and no `--ref` is pinned: `update` leaves it alone until you pass `--ref` or `--revision` for it. Skills declared by an older version have no `ref`, so they follow the default branch.
 - **What counts as an update.** Only a change to the skill's own files. Other commits in the same repository are ignored. If the folder moved, the skill is found again by name.
 - **What else changes.** Nothing. Installing, updating or removing one skill leaves every other locked skill as it is. `agent-env update` is the command that refreshes profile skills from the catalog.
-- **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog. Versions up to v0.2.0 cannot read these declarations and stop with "missing field `git`", so teammates need to upgrade first. The same goes for repositories outside GitHub.
+- **Catalog skills** are declared by name and locked like profile skills. `skill update` takes the version in your active catalog.
 - **Skills that a profile also provides.** One declared from the catalog overrides the profile's loading policy (`--manual`), and `skill update` refreshes it on its own. One declared from Git must be at the profile's commit, so `skill update` skips it. If the profile later moves to another commit, `agent-env update` stops and asks you to remove the declaration.
+
+**Working with v0.2.0 and older.** Upgrade everyone who uses a repository, and its CI, before you use the features below in it.
+
+- Older versions stop with an error on a skill declared by catalog name, on a source outside GitHub, and on a skill at the root of its repository.
+- They ignore `ref`, which is saved by `--ref`, `--revision` and web-page URLs. `apply --check` then reports drift, and any command that edits `.agents/env.json` drops the `ref`, so a pinned skill starts to follow the default branch.
+- Before `agent-env machine rollback` to v0.2.0, remove machine skills that come from outside GitHub or from the root of a repository. The older version cannot start with them or remove them.
 
 ### Private and non-GitHub repositories
 
