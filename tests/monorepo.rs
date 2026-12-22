@@ -8,6 +8,7 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use agent_env::engine::conflicts::Resolution;
 use agent_env::engine::model::{
     Catalog, GitSource, Recipe, RecipeScope, Skill, SkillLayout, built_in_catalog, stable_key,
 };
@@ -258,4 +259,155 @@ fn a_personal_copy_is_named_once_for_several_components() {
     };
     let text = shadow_warning(&[shadowed("web"), shadowed("admin")]).unwrap();
     assert_eq!(text.matches("skills/br)").count(), 1, "{text}");
+}
+
+fn git(root: &Path, args: &[&str]) -> bool {
+    let out = Command::new("git")
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+        .args(args)
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    out.status.success()
+}
+
+fn commit(root: &Path, message: &str) {
+    assert!(git(root, &["add", "-A"]) && git(root, &["commit", "-q", "-m", message]));
+}
+
+fn rebuild(root: &Path, cat: &Catalog) {
+    let opts = ApplyProjectOptions { rebuild_lock: true, ..Default::default() };
+    apply_project(root, cat, opts, &mut Sources::default()).unwrap();
+}
+
+fn resolution(root: &Path, keep: Option<&[&str]>, overwrite: Option<&[&str]>) -> Resolution {
+    let own = |l: Option<&[&str]>| l.map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    Resolution::new(root, own(keep).as_deref(), own(overwrite).as_deref()).unwrap()
+}
+
+#[test]
+fn a_kept_file_stops_its_skill_from_moving_away() {
+    let old = "apps/web/.agents/skills/svelte-5/SKILL.md";
+    let new = ".agents/skills/svelte-5/SKILL.md";
+    for drop_it in [false, true] {
+        let tmp = repo(&["apps/web"]);
+        let root = tmp.path();
+        let cat = inline_catalog();
+        install(root, &cat, "svelte", "apps/web");
+        make_legacy(root, &cat);
+        fs::write(root.join(old), "Mine.\n").unwrap();
+        let apply = |update: bool, resolution: Resolution| {
+            let opts = ApplyProjectOptions { update, resolution, ..Default::default() };
+            apply_project(root, &cat, opts, &mut Sources::default())
+        };
+        apply(false, resolution(root, Some(&[]), None)).unwrap();
+        // The choice also counts when it is made in the same command, or was made before.
+        for choice in [resolution(root, Some(&[]), None), Resolution::default()] {
+            let err = apply(true, choice).err().unwrap().to_string();
+            assert!(err.contains(old) && err.contains("moves to .agents/skills/svelte-5"), "{err}");
+            assert_eq!(fs::read_to_string(root.join(old)).unwrap(), "Mine.\n");
+            assert!(!holds_files(&root.join(".agents/skills")));
+        }
+        if drop_it {
+            apply(true, resolution(root, None, Some(&[old]))).unwrap();
+            assert_ne!(fs::read_to_string(root.join(new)).unwrap(), "Mine.\n");
+        } else {
+            fs::create_dir_all(root.join(new).parent().unwrap()).unwrap();
+            fs::rename(root.join(old), root.join(new)).unwrap();
+            apply(true, resolution(root, Some(&[new]), None)).unwrap();
+            assert_eq!(fs::read_to_string(root.join(new)).unwrap(), "Mine.\n");
+            assert_eq!(lock(root)["files"][new]["kept"], true);
+        }
+        assert!(!holds_files(&root.join("apps/web/.agents")));
+        assert!(!holds_files(&root.join("apps/web/.claude")));
+        assert!(check_project(root, &cat, false).unwrap().clean);
+    }
+}
+
+#[test]
+fn a_kept_file_stops_components_from_getting_their_own_copies() {
+    let tmp = repo(&["apps/web", "apps/admin"]);
+    let root = tmp.path();
+    let mut cat = inline_catalog();
+    install(root, &cat, "svelte", "apps/web");
+    install(root, &cat, "svelte", "apps/admin");
+    let file = ".agents/skills/svelte-5/SKILL.md";
+    fs::write(root.join(file), "Mine.\n").unwrap();
+    edit_skill(&mut cat, "svelte-5");
+    let opts = ApplyProjectOptions {
+        resolution: resolution(root, Some(&[]), None),
+        refresh_shared: vec![("apps/web".to_string(), "svelte-5".to_string())],
+        ..Default::default()
+    };
+    let err = apply_project(root, &cat, opts, &mut Sources::default()).err().unwrap().to_string();
+    assert!(
+        err.contains("apps/admin/.agents/skills/svelte-5 and apps/web/.agents/skills/svelte-5"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(root.join(file)).unwrap(), "Mine.\n");
+    // Removing the skill is not a move: the file stays, as documented.
+    let opts = || ApplyProjectOptions { resolution: resolution(root, Some(&[]), None), ..Default::default() };
+    apply_project(root, &cat, opts(), &mut Sources::default()).unwrap();
+    for path in ["apps/web", "apps/admin"] {
+        remove_project_profile(root, &cat, "svelte", path, true, &mut Sources::default()).unwrap();
+    }
+    assert_eq!(fs::read_to_string(root.join(file)).unwrap(), "Mine.\n");
+}
+
+#[test]
+fn rebuild_lock_owns_what_git_moved_along_with_a_migrated_layout() {
+    for migration_is_ours in [false, true] {
+        let tmp = repo(&["apps/web"]);
+        let root = tmp.path();
+        let cat = inline_catalog();
+        install(root, &cat, "svelte", "apps/web");
+        make_legacy(root, &cat);
+        commit(root, "base");
+        assert!(git(root, &["branch", "-M", "main"]) && git(root, &["checkout", "-q", "-b", "other"]));
+        if migration_is_ours { install(root, &cat, "react", "apps/web") } else { update(root, &cat, true) }
+        commit(root, "theirs");
+        assert!(git(root, &["checkout", "-q", "main"]));
+        if migration_is_ours { update(root, &cat, true) } else { install(root, &cat, "react", "apps/web") }
+        commit(root, "ours");
+        assert!(!git(root, &["merge", "other"]));
+
+        rebuild(root, &cat);
+        assert!(root.join(".agents/skills/react-web-engineering/SKILL.md").is_file());
+        assert!(!holds_files(&root.join("apps/web/.claude")));
+        commit(root, "merged");
+        assert!(check_project(root, &cat, false).unwrap().clean);
+        remove_project_profile(root, &cat, "react", "apps/web", true, &mut Sources::default()).unwrap();
+        for dir in [".agents/skills", ".claude/skills"] {
+            let left = root.join(dir).join("react-web-engineering");
+            assert!(fs::symlink_metadata(&left).is_err(), "{} stays", left.display());
+        }
+    }
+}
+
+#[test]
+fn rebuild_lock_does_not_migrate_an_older_layout() {
+    let tmp = repo(&["apps/web"]);
+    let root = tmp.path();
+    let cat = inline_catalog();
+    install(root, &cat, "svelte", "apps/web");
+    make_legacy(root, &cat);
+    commit(root, "base");
+    assert!(git(root, &["branch", "-M", "main"]) && git(root, &["checkout", "-q", "-b", "other"]));
+    install(root, &cat, "react", "apps/web");
+    commit(root, "theirs");
+    assert!(git(root, &["checkout", "-q", "main"]));
+    install(root, &cat, "rust", "apps/web");
+    commit(root, "ours");
+    assert!(!git(root, &["merge", "other"]));
+    // Neither branch has this set, so nothing of the component can be reused.
+    let manifest = serde_json::json!({ "schema": 1, "components": { "apps/web": ["react", "rust"] },
+        "skills": [], "plugins": [] });
+    fs::write(root.join(".agents/env.json"), manifest.to_string()).unwrap();
+    rebuild(root, &cat);
+    assert!(lock(root)["recipe"].get("skillLayout").is_none());
+    assert!(root.join("apps/web/.agents/skills/react-web-engineering/SKILL.md").is_file());
+    assert!(!holds_files(&root.join(".agents/skills")));
+    assert!(check_project(root, &cat, false).unwrap().clean);
 }

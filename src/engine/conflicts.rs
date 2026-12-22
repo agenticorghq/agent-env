@@ -69,8 +69,9 @@ pub struct Resolution {
 /// Files that only work unchanged: plugin packages are validated as a whole, and the saved shared
 /// catalog has to be the pinned one.
 fn must_match(path: &str) -> bool {
-    path == SHARED_CATALOG_PATH ||
-    path.starts_with(".agents/plugins/") || path.starts_with(".agents/.local/plugins/")
+    path == SHARED_CATALOG_PATH
+        || path.starts_with(".agents/plugins/")
+        || path.starts_with(".agents/.local/plugins/")
 }
 
 fn normalize_selector(root: &Path, raw: &str) -> Result<String, ShellError> {
@@ -120,6 +121,11 @@ impl Resolution {
             overwrite,
             regenerate: BTreeMap::new(),
         })
+    }
+
+    /// Whether the user passed `--keep` or `--overwrite`.
+    pub fn is_given(&self) -> bool {
+        self.keep.is_some() || self.overwrite.is_some()
     }
 
     pub fn regenerating(mut self, files: BTreeMap<String, Option<String>>) -> Self {

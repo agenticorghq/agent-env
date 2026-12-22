@@ -1978,3 +1978,155 @@ fn a_broken_block_in_the_home_directory_is_named_as_such() {
         .failure()
         .stderr(predicate::str::contains("instruction block: ~/.claude/CLAUDE.md"));
 }
+
+/// A machine whose own catalog has a profile per letter, each with one skill of that name.
+fn machine_catalog(home: &Path, versions: &[(&str, &str)]) {
+    let skill = |(name, body): &(&str, &str)| {
+        let text = format!("---\nname: s{name}\ndescription: Test\n---\n{body}\n");
+        (format!("s{name}"), serde_json::json!({ "policy": "auto", "files": { "SKILL.md": text } }))
+    };
+    let profile = |(name, _): &(&str, &str)| {
+        let skills = [format!("s{name}")];
+        (format!("p{name}"), serde_json::json!({ "description": "Test", "skills": skills }))
+    };
+    let catalog = serde_json::json!({
+        "schema": 1,
+        "skills": versions.iter().map(skill).collect::<serde_json::Map<_, _>>(),
+        "profiles": versions.iter().map(profile).collect::<serde_json::Map<_, _>>(),
+    });
+    write(home, ".agent-env/catalog.json", &catalog.to_string());
+}
+
+/// Run each list of commands on its own branch and merge, which must leave a conflict.
+fn merge_after(home: &Path, root: &Path, theirs: &[&[&str]], ours: &[&[&str]]) {
+    let run = |commands: &[&[&str]]| {
+        for args in commands {
+            cli(home, root, &[args, &["--no-hooks"][..]].concat()).success();
+        }
+    };
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    run(theirs);
+    commit(root, "theirs");
+    git(root, &["checkout", "-q", "main"]);
+    run(ours);
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+}
+
+#[test]
+fn cli_previews_a_rebuild_without_changing_anything() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    machine_catalog(home.path(), &[("a", "A"), ("b", "B"), ("c", "C")]);
+    cli(home.path(), root, &["profile", "install", "pa", "--no-hooks"]).success();
+    merge_after(
+        home.path(),
+        root,
+        &[&["profile", "install", "pb"]],
+        &[&["profile", "install", "pc"]],
+    );
+    let before = git(root, &["status", "--porcelain"]);
+    let lock = read(root, SHARED_LOCK);
+    cli(home.path(), root, &["apply", "--rebuild-lock", "--dry-run"])
+        .success()
+        .stderr(predicate::str::contains("Unresolved").not());
+    assert_eq!(git(root, &["status", "--porcelain"]), before);
+    assert_eq!(read(root, SHARED_LOCK), lock);
+    cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"]).success();
+    cli(home.path(), root, &["apply", "--check"]).success();
+}
+
+#[test]
+fn rebuild_lock_keeps_an_update_when_the_other_branch_changed_how_the_skill_loads() {
+    for update_is_ours in [false, true] {
+        let home = TempDir::new().unwrap();
+        let tmp = repo();
+        let root = tmp.path();
+        machine_catalog(home.path(), &[("a", "First.")]);
+        cli(home.path(), root, &["skill", "install", "sa", "--no-hooks"]).success();
+        commit(root, "base");
+        let update = || {
+            machine_catalog(home.path(), &[("a", "Second.")]);
+            cli(home.path(), root, &["skill", "update", "--no-hooks"]).success();
+        };
+        let reload = || {
+            machine_catalog(home.path(), &[("a", "First.")]);
+            cli(home.path(), root, &["skill", "remove", "sa", "--no-hooks"]).success();
+            cli(home.path(), root, &["skill", "install", "sa", "--manual", "--no-hooks"]).success();
+        };
+        git(root, &["checkout", "-q", "-b", "other"]);
+        if update_is_ours { reload() } else { update() }
+        commit(root, "theirs");
+        git(root, &["checkout", "-q", "main"]);
+        if update_is_ours { update() } else { reload() }
+        commit(root, "ours");
+        assert!(!try_git(root, &["merge", "other"]).0);
+
+        cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"])
+            .success()
+            .stdout(predicate::str::contains("differently").not());
+        let text = read(root, ".agents/skills/sa/SKILL.md");
+        assert!(text.contains("Second.") && text.contains("disable-model-invocation"), "{text}");
+        cli(home.path(), root, &["apply", "--check"]).success();
+    }
+}
+
+#[test]
+fn rebuild_lock_drops_a_skill_when_each_branch_removed_one_of_its_two_sources() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    machine_catalog(home.path(), &[("a", "A"), ("c", "C")]);
+    for args in [["skill", "install", "sa"], ["profile", "install", "pa"], ["profile", "install", "pc"]] {
+        cli(home.path(), root, &[&args[..], &["--no-hooks"]].concat()).success();
+    }
+    merge_after(home.path(), root, &[&["skill", "remove", "sa"]], &[&["profile", "remove", "pa"]]);
+    cli(home.path(), root, &["apply", "--rebuild-lock", "--no-hooks"]).success();
+    assert!(!root.join(".agents/skills/sa").exists());
+    assert!(root.join(".agents/skills/sc").exists());
+    cli(home.path(), root, &["apply", "--check"]).success();
+}
+
+#[test]
+fn rebuild_lock_drops_a_skill_when_each_branch_removed_one_of_its_two_profiles() {
+    let cat = offline_catalog();
+    let tmp = repo();
+    let root = tmp.path();
+    for profile in ["python", "go", "ui"] {
+        install(root, &cat, profile);
+    }
+    commit(root, "base");
+    let remove = |profile: &str| {
+        remove_project_profile(root, &cat, profile, ".", true, &mut Sources::default()).unwrap();
+    };
+    git(root, &["checkout", "-q", "-b", "other"]);
+    remove("python");
+    commit(root, "theirs");
+    git(root, &["checkout", "-q", "main"]);
+    remove("go");
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert!(!root.join(".agents/skills/backend-engineering").exists());
+    assert!(root.join(".agents/skills/architecture-rules").exists());
+    assert!(!read(root, SHARED_LOCK).contains("database-engineer"));
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn skill_update_settles_edited_files_when_nothing_is_newer() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    machine_catalog(home.path(), &[("a", "A")]);
+    cli(home.path(), root, &["skill", "install", "sa", "--no-hooks"]).success();
+    let file = ".agents/skills/sa/SKILL.md";
+    edit(root, file);
+    cli(home.path(), root, &["skill", "update", "--no-hooks", "--overwrite", "nonsense"])
+        .code(2)
+        .stderr(predicate::str::contains("No conflicting file at: nonsense"));
+    cli(home.path(), root, &["skill", "update", "--no-hooks", "--overwrite"]).success();
+    assert!(!read(root, file).contains("My own line."));
+}

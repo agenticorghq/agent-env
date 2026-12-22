@@ -686,13 +686,14 @@ pub fn update_skills(
 ) -> Result<UpdateOutput, ShellError> {
     let cur = read_project(root)?;
     let plan = plan_repo(root, catalog, filter, retarget, sources)?;
-    if plan.updates.is_empty() {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
+    // With a choice about conflicting files there is still something to settle.
+    if plan.updates.is_empty() && !resolution.is_given() {
         return Ok(UpdateOutput {
             rows: plan.rows,
             apply: None,
         });
     }
-    let ApplyFlags { no_hooks, resolution } = flags.into();
     let (mut shared, mut local) = (cur.shared.clone(), cur.local.clone());
     let mut opts = ApplyProjectOptions {
         expected_inputs: Some(cur.inputs),

@@ -325,7 +325,7 @@ agent-env profile install react --keep .agents/skills/ui    # Install a profile 
 ```
 
 - Without paths, a flag covers every conflicting file. With paths (files or folders, relative to the repository root), it covers only those, and a longer path wins over a shorter one.
-- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If a new version has a folder where you kept a file or link, that folder's files are left out until you hand the file back. If you remove the profile, a kept file stays on disk.
+- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If a new version has a folder where you kept a file or link, that folder's files are left out until you hand the file back. If you remove the profile, a kept file stays on disk. If a change would install the skill in another folder, as when a monorepo starts to share one copy, the command stops and says where to move your file.
 - **Overwritten files are saved first** under `.agents/.state/replaced/`, which Git ignores.
 - Files inside a plugin package are validated as a whole, so they can only be overwritten.
 - For an MCP server, the message says how to settle that one entry. These flags do not apply to it.

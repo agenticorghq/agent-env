@@ -12,7 +12,7 @@ use crate::engine::conflicts::{
 };
 use crate::engine::mcp::{MCP_RECEIPT_KIND, McpEntryReceipt, is_mcp_path, mcp_receipt_actual};
 use crate::engine::model::{
-    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, Skill, active_harness_set, parse_frontmatter,
+    GlobalRecipe, GlobalSkill, NativePlugin, Recipe, RecipeScope, Skill, active_harness_set, parse_frontmatter,
     posix_dirname, posix_join, posix_relative, specialist_name, stable_key,
     validate_component, validate_id, validate_recipe_value,
 };
@@ -1051,6 +1051,30 @@ fn rewrite_frontmatter_name(raw: &str, new_name: &str) -> Result<String, ShellEr
     Ok(format!("---\n{updated_header}\n---\n{}", fm.body))
 }
 
+/// Where a skill is installed: its own folder first, then the links to it.
+pub fn skill_places(
+    r: &Recipe,
+    scope: &RecipeScope,
+    skill: &Skill,
+    local: bool,
+) -> Result<Vec<String>, ShellError> {
+    let home = r.skill_home(scope, skill);
+    if !local {
+        let link = posix_join(home, &format!(".claude/skills/{}", skill.name));
+        return Ok(vec![r.skill_base(scope, skill)?, link]);
+    }
+    let name = local_skill_name(&skill.name)?;
+    Ok(vec![
+        local_skill_base(home, &name),
+        posix_join(home, &format!(".agents/skills/{name}")),
+        posix_join(home, &format!(".claude/skills/{name}")),
+    ])
+}
+
+fn local_skill_base(home: &str, local_name: &str) -> String {
+    format!(".agents/.local/skills/{}/{local_name}", &sha256_hex(home.as_bytes())[..12])
+}
+
 fn localize(
     wanted: &BTreeMap<String, Wanted>,
     r: &Recipe,
@@ -1075,8 +1099,7 @@ fn localize(
             let from = r.skill_base(scope, spec)?;
             let home = r.skill_home(scope, spec);
             let local_name = local_skill_name(&spec.name)?;
-            let scope_hash = sha256_hex(home.as_bytes());
-            let to = format!(".agents/.local/skills/{}/{}", &scope_hash[..12], local_name);
+            let to = local_skill_base(home, &local_name);
             let from_prefix = format!("{from}/");
             let skill_md_path = format!("{from}/SKILL.md");
 

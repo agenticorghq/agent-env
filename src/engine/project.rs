@@ -27,7 +27,7 @@ use crate::engine::plugins::{
 };
 use crate::engine::render::{
     DriftEntry, Lock, Wanted, compile_repo, drift, empty_lock, reconcile_with, seal_lock,
-    validate_lock_value,
+    skill_places, validate_lock_value,
 };
 use crate::engine::shared_catalog::{
     SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
@@ -783,6 +783,65 @@ fn refresh_catalog_skills(
     Ok(())
 }
 
+fn installed_recipe(lock: &Lock) -> Vec<Recipe> {
+    lock.recipe.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()
+}
+
+/// A kept file only has an effect where its skill is installed, so stop when the skill moves away.
+fn check_kept_homes(
+    kept: &[String],
+    before: &[Recipe],
+    after: &Recipe,
+    local: bool,
+) -> Result<(), ShellError> {
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mut used = BTreeSet::new();
+    for scope in &after.scopes {
+        for skill in &scope.skills {
+            used.extend(skill_places(after, scope, skill, local)?);
+        }
+    }
+    let mut moves: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for recipe in before {
+        for scope in &recipe.scopes {
+            let Some(new_scope) = after.scopes.iter().find(|s| s.path == scope.path) else { continue };
+            for skill in &scope.skills {
+                let Some(new) = new_scope.skills.iter().find(|s| s.name == skill.name) else { continue };
+                let old_places = skill_places(recipe, scope, skill, local)?;
+                let new_places = skill_places(after, new_scope, new, local)?;
+                for (old, new) in old_places.into_iter().zip(new_places) {
+                    if !used.contains(&old) {
+                        moves.entry(old).or_default().insert(new);
+                    }
+                }
+            }
+        }
+    }
+    for path in kept {
+        for (old, new) in &moves {
+            let Some(rest) = path.strip_prefix(old.as_str()) else { continue };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
+            let targets: Vec<String> = new.iter().map(|n| format!("{n}{rest}")).collect();
+            return Err(ShellError::runtime_with_help(
+                format!(
+                    "You keep your own {path}, but its skill moves to {}, so nothing was changed",
+                    new.iter().cloned().collect::<Vec<_>>().join(" and ")
+                ),
+                format!(
+                    "To keep your version, move it to {} and run the same command again with `--keep {}`. To drop it, add `--overwrite {path}` (AgentEnv saves a copy first).",
+                    targets.join(" and "),
+                    targets.join(" ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct ApplyOutput {
     pub file_lines: Vec<String>,
     pub plugin_lines: Vec<String>,
@@ -809,7 +868,12 @@ pub fn apply_project(
     let mut resolution = options.resolution;
     let mut recovery_summary = None;
     let mut one_sided = false;
+    let mut arrived = BTreeSet::new();
+    let mut shared_before = installed_recipe(&current.shared_lock);
+    let local_before = installed_recipe(&current.local_lock);
     if let Some(r) = recovered {
+        arrived = r.arrived;
+        shared_before.extend(r.recipes);
         assert_snapshots(root, &r.inputs)?;
         resolution = resolution.regenerating(r.regenerate);
         recovery_summary = Some(r.summary);
@@ -898,7 +962,10 @@ pub fn apply_project(
         }
     }
 
-    let sp = reconcile_with(root, &sw, &shared_prior, false, &resolution)?;
+    let mut sp = reconcile_with(root, &sw, &shared_prior, false, &resolution)?;
+    for (_, record) in sp.records.iter_mut().filter(|(p, r)| arrived.contains(*p) && !r.is_kept()) {
+        record.owned = true;
+    }
     let lp = reconcile_with(root, &lw, &local_prior, false, &resolution)?;
     let mp = reconcile_mcp(
         root,
@@ -949,6 +1016,8 @@ pub fn apply_project(
     if !conflicts.is_empty() {
         return Err(conflict_error(&conflicts, can_diff(&conflicts)));
     }
+    check_kept_homes(&kept, &shared_before, &sr, false)?;
+    check_kept_homes(&kept, &local_before, &lr, true)?;
     let kept_lines: Vec<String> = kept.iter().map(|p| format!("[=] {p} (kept yours)")).collect();
     let mut ops: Vec<Op> = Vec::new();
     ops.extend(sp.operations);
@@ -1225,8 +1294,12 @@ pub fn apply_project_with_hooks(
 ) -> Result<ApplyOutput, ShellError> {
     let dry_run = options.dry_run;
     let no_hooks = options.no_hooks;
+    // Until a rebuild is applied, the declarations and lock on disk cannot be read.
+    let readable = !(dry_run && options.rebuild_lock);
     let mut out = apply_project(root, catalog, options, sources)?;
-    out.warning = shadow_warning(&shadowed_skills(root, catalog)?);
+    if readable {
+        out.warning = shadow_warning(&shadowed_skills(root, catalog)?);
+    }
     if dry_run || no_hooks {
         return Ok(out);
     }

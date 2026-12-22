@@ -14,8 +14,8 @@ use serde_json::Value;
 use crate::engine::conflicts::{Decision, OnDisk, Resolution, on_disk, unchanged};
 use crate::engine::mcp::{MCP_RECEIPT_KIND, merge_mcp_receipts, settle_mcp_conflict};
 use crate::engine::model::{
-    Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope, Skill, expand,
-    skill_layout_for, stable_key, validate_manifest, validate_manifest_value,
+    Catalog, DeclaredSkill, GitSource, Manifest, NativePlugin, Recipe, RecipeScope, Skill, SkillLayout,
+    expand, skill_layout_for, stable_key, validate_manifest, validate_manifest_value,
 };
 use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
 use crate::engine::project::{SHARED_LOCK, SHARED_PATH, resolve_recipe};
@@ -69,6 +69,10 @@ pub struct RecoveredLock {
     /// Generated files that the merge combined or left conflicts in. For an instruction file whose
     /// block the merge duplicated, the value is its text with one block left.
     pub regenerate: BTreeMap<String, Option<String>>,
+    /// Files that neither branch has: Git moved them along with a renamed folder.
+    pub arrived: BTreeSet<String>,
+    /// What each branch had installed.
+    pub recipes: Vec<Recipe>,
     pub summary: String,
     /// Whether only one side of a possible merge was found, so that records may be missing.
     pub one_sided: bool,
@@ -456,6 +460,7 @@ fn merge_scope(
         scope.map(|s| get(s).clone()).unwrap_or_default()
     }
     let (profiles, declared) = declared_at(manifest, path);
+    let base_skills = list(base, |s| &s.skills);
     let mut pick = |what: &str, name: &str| {
         notes.insert(format!("{what} {name}"));
     };
@@ -468,7 +473,7 @@ fn merge_scope(
         |_, o, _| Ok(o),
     )?;
     scope.skills = merge_entries(
-        &list(base, |s| &s.skills),
+        &base_skills,
         &list(ours, |s| &s.skills),
         &list(theirs, |s| &s.skills),
         |s| s.name.clone(),
@@ -478,6 +483,19 @@ fn merge_scope(
                 let same = o.git == t.git && o.files == t.files;
                 if d.git.is_some() || same {
                     return Ok([o, t].into_iter().find(|s| has_source(s, d)));
+                }
+            }
+            // One branch may have updated the skill while the other changed how it is loaded.
+            let same_content = |a: &Skill, b: &Skill| a.git == b.git && a.files == b.files;
+            if let Some(b) = base_skills.iter().find(|b| b.name == name) {
+                let updated = if same_content(&t, b) || same_content(&o, &t) {
+                    Some(&o)
+                } else {
+                    same_content(&o, b).then_some(&t)
+                };
+                if let Some(updated) = updated {
+                    let policy = if o.policy == b.policy { &t.policy } else { &o.policy };
+                    return Ok(Some(Skill { policy: policy.clone(), ..updated.clone() }));
                 }
             }
             pick("skill", name);
@@ -518,15 +536,40 @@ fn merge_scope(
         },
     )?;
 
+    // Each branch may have dropped one of two things that provided the same skill.
+    let is_declared = |name: &str| declared.iter().any(|d| d.name == name);
+    if profiles.is_empty() {
+        scope.skills.retain(|s| is_declared(&s.name));
+    } else if let Some(provided) = &scope.profile_skills {
+        scope.skills.retain(|s| provided.contains_key(&s.name) || is_declared(&s.name));
+    }
+
     // One branch may have dropped a profile whose skills a profile from the other still needs.
     let known = profiles.iter().all(|p| catalog.profiles.contains_key(p));
-    let dropped = merge
+    let dropped: Vec<String> = merge
         .base
         .as_ref()
         .and_then(|b| b.manifest.as_ref())
-        .is_some_and(|m| declared_at(m, path).0.iter().any(|p| !profiles.contains(p)));
-    if dropped && known {
+        .map(|m| declared_at(m, path).0)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| !profiles.contains(p))
+        .collect();
+    if !dropped.is_empty() && known {
         let needed = expand(catalog, &profiles)?;
+        let in_catalog: Vec<String> =
+            dropped.into_iter().filter(|p| catalog.profiles.contains_key(p)).collect();
+        let gone = expand(catalog, &in_catalog)?;
+        let left_over = |gone: &[String], needed: &[String], name: &String| {
+            gone.contains(name) && !needed.contains(name)
+        };
+        scope.agents.retain(|a| !left_over(&gone.agents, &needed.agents, &a.name));
+        if let Some(provided) = &mut scope.profile_skills {
+            provided.retain(|name, _| !left_over(&gone.skills, &needed.skills, name));
+        }
+        scope.skills.retain(|s| {
+            is_declared(&s.name) || !left_over(&gone.skills, &needed.skills, &s.name)
+        });
         let lacks_skill = needed.skills.iter().any(|n| !scope.skills.iter().any(|s| s.name == *n));
         let lacks_agent = needed.agents.iter().any(|n| !scope.agents.iter().any(|a| a.name == *n));
         if lacks_skill || lacks_agent {
@@ -645,9 +688,14 @@ fn merged_recipe(
     let layout = |r: &Option<Recipe>| {
         r.as_ref().filter(|r| skill_layout_for(&r.scopes).is_some()).map(|r| r.skill_layout)
     };
-    let skill_layout = match (skill_layout_for(&scopes), layout(&base), layout(&ours), layout(&theirs)) {
-        (None, ..) => None,
-        (fresh, _, None, None) => fresh,
+    let has_component = manifest
+        .components
+        .keys()
+        .chain(manifest.skills.iter().map(|s| &s.path))
+        .any(|path| path != ".");
+    let skill_layout = match (has_component, layout(&base), layout(&ours), layout(&theirs)) {
+        (false, ..) => None,
+        (_, _, None, None) => Some(SkillLayout::Root),
         (_, _, Some(only), None) | (_, _, None, Some(only)) => only,
         (_, b, Some(o), Some(t)) => if b == Some(o) { t } else { o },
     };
@@ -678,7 +726,8 @@ fn merged_recipe(
     };
     let value = serde_json::to_value(&recipe).map_err(|e| ShellError::runtime(e.to_string()))?;
     let lock = seal_lock(stable_key(&known)?, Some(value), BTreeMap::new())?;
-    resolve_recipe(catalog, manifest, &lock, false, false, Some(&known))
+    let resolved = resolve_recipe(catalog, manifest, &lock, false, false, Some(&known))?;
+    Ok(Recipe { skill_layout, ..resolved })
 }
 
 // --- Merging the file inventory ---
@@ -1102,7 +1151,20 @@ pub fn recover_shared_lock(
         ));
     }
     summary.push_str("Review the result, then stage and commit it.");
+    let sides: Vec<&Side> = std::iter::once(&merge.ours).chain(&merge.theirs).collect();
+    let mut arrived = BTreeSet::new();
+    if merge.theirs.is_some() {
+        let tracked = git_text(root, &["ls-files", "-z"]).unwrap_or_default();
+        arrived.extend(
+            tracked
+                .split('\0')
+                .filter(|p| !p.is_empty() && sides.iter().all(|s| !s.tree.entries.contains_key(*p)))
+                .map(str::to_string),
+        );
+    }
     Ok(RecoveredLock {
+        arrived,
+        recipes: sides.iter().filter_map(|s| s.recipe.clone()).collect(),
         lock: seal_lock(stable_key(&manifest)?, Some(value), files)?,
         manifest,
         inputs,
