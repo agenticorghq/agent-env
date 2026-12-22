@@ -233,7 +233,9 @@ fn refuses_to_replace_entries_it_does_not_own() {
     let same = r#"{"mcpServers":{"docs":{"url":"https://docs.example.com/mcp","type":"http"}}}"#;
     repo.write(".mcp.json", same);
     repo.mcp(&add).success();
-    repo.mcp(&["remove", "docs"]).success();
+    repo.mcp(&["remove", "docs"])
+        .success()
+        .stderr(predicate::str::contains("docs is still in .mcp.json"));
     assert_eq!(repo.text(".mcp.json"), same);
 
     // So are other spellings of the same server.
@@ -264,6 +266,16 @@ fn keeps_settings_that_agents_save_inside_a_managed_entry() {
     );
     repo.mcp(&["remove", "docs"]).success();
     assert!(!repo.exists(".codex/config.toml"));
+}
+
+#[test]
+fn replacing_a_server_keeps_toml_comments() {
+    let repo = Repo::new();
+    repo.mcp(&["add", "x", "--env", "A=b", "--", "npx", "a"]).success();
+    let styled = "# top\n[mcp_servers.x]\n# why\ncommand = \"npx\" # c2\nargs = [\n  \"a\", # c3\n]\n# note\nenv = { A = \"b\" } # c4\n";
+    repo.write(".codex/config.toml", styled);
+    repo.mcp(&["add", "x", "--replace", "--env", "A=c", "--", "npx", "a"]).success();
+    assert_eq!(repo.text(".codex/config.toml"), styled.replace("\"b\"", "\"c\""));
 }
 
 #[test]
@@ -349,7 +361,7 @@ fn leaves_unreadable_config_alone() {
         repo.write(path, text);
         repo.mcp(&["add", "docs", "--url", "https://docs.example.com/mcp"])
             .failure()
-            .stderr(predicate::str::contains(format!("Cannot edit {path}")));
+            .stderr(predicate::str::contains(format!("Cannot read {path}")));
         assert_eq!(repo.text(path), text);
     }
 }
@@ -384,6 +396,11 @@ fn never_commits_a_secret_or_an_untranslatable_value() {
         (local(&["https://example.com/mcp?token=v"]), "'token' in a URL"),
         (local(&["-t", "ghp_v"]), "looks like a credential"),
         (local(&["Bearer v"]), "looks like a credential"),
+        (local(&["--env=API_KEY=v"]), "API_KEY looks like a secret"),
+        (local(&["--header=X-API-Key: v"]), "X-API-Key looks like a secret"),
+        (McpServer { env: map("PGPASSWORD", "v"), ..local(&[]) }, "--env-var PGPASSWORD"),
+        (McpServer { env: map("DB_PASS", "v"), ..local(&[]) }, "--env-var DB_PASS"),
+        (McpServer { env: map("MYSQL_PWD", "v"), ..local(&[]) }, "--env-var MYSQL_PWD"),
         (McpServer { env: map("GH_PAT", "v"), ..local(&[]) }, "--env-var GH_PAT"),
         (McpServer { env: map("OPENAI", "sk-proj-v"), ..local(&[]) }, "looks like a credential"),
         (McpServer { headers: map("X-Auth", "v"), ..remote(ok) }, "--header-env"),
@@ -413,7 +430,7 @@ fn never_commits_a_secret_or_an_untranslatable_value() {
     for args in [
         &["--token-file", "x", "--verbose"][..],
         &["run", "-e", "GITHUB_TOKEN", "LOG=info", "sk-learn-mcp-server", "host:80"],
-        &["https://example.com/a?mode=b"],
+        &["https://example.com/a?mode=b", "--env=LOG=info", "PWD=/srv"],
     ] {
         local(args).validate().unwrap();
     }

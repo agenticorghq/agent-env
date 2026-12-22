@@ -195,18 +195,17 @@ impl McpServer {
             }
         }
         for (i, arg) in self.args.iter().enumerate() {
-            let Some(flag) = arg.strip_prefix("--") else {
-                let name = |re: &Regex| {
-                    re.captures(arg).and_then(|c| c.get(1)).map(|m| m.as_str())
-                };
-                let secret = name(&ASSIGNMENT_RE)
-                    .filter(|n| names_a_secret(n))
-                    .or_else(|| name(&HEADER_RE).filter(|n| is_secret_header(n)));
-                if let Some(name) = secret {
-                    return fail(format!(
-                        "the value of {name} looks like a secret, and this file is committed; pass it with --env-var"
-                    ));
-                }
+            let flag = arg.strip_prefix("--");
+            let plain = match flag {
+                Some(flag) => flag.split_once('=').map_or("", |(_, value)| value),
+                None => arg,
+            };
+            if let Some(name) = secret_in_argument(plain) {
+                return fail(format!(
+                    "the value of {name} looks like a secret, and this file is committed; pass it with --env-var"
+                ));
+            }
+            let Some(flag) = flag else {
                 continue;
             };
             let (flag, has_value) = match flag.split_once('=') {
@@ -331,10 +330,20 @@ impl McpServer {
 fn names_a_secret(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let last = lower.rsplit(['_', '-', '.']).next().unwrap_or_default();
-    ["token", "secret", "password", "passwd", "credential", "credentials", "key", "pat"].contains(&last)
-        || ["apikey", "accesstoken", "authtoken", "clientsecret"]
+    ["token", "secret", "pass", "credential", "credentials", "key", "pat"].contains(&last)
+        // A bare PWD is the working directory.
+        || (last == "pwd" && last != lower)
+        || ["password", "passwd", "apikey", "accesstoken", "authtoken", "clientsecret"]
             .iter()
             .any(|s| last.ends_with(s))
+}
+
+/// Name of a secret in a `NAME=value` or `Header: value` argument.
+fn secret_in_argument(arg: &str) -> Option<&str> {
+    let name = |re: &Regex| Some(re.captures(arg)?.get(1)?.as_str());
+    name(&ASSIGNMENT_RE)
+        .filter(|n| names_a_secret(n))
+        .or_else(|| name(&HEADER_RE).filter(|n| is_secret_header(n)))
 }
 
 fn is_secret_header(name: &str) -> bool {
@@ -420,6 +429,20 @@ pub fn unsupported_agents(server: &McpServer, harnesses: Option<&[String]>) -> V
         .collect()
 }
 
+/// Agent config files that contain a server with this name.
+pub fn files_with_server(root: &Path, name: &str) -> Result<Vec<&'static str>, ShellError> {
+    let mut found = Vec::new();
+    for target in &TARGETS {
+        let snap = snapshot(root, target.path)?;
+        if snap.is_some()
+            && Doc::parse(target.path, &read_text(target.path, &snap)?)?.get(name).is_some()
+        {
+            found.push(target.path);
+        }
+    }
+    Ok(found)
+}
+
 enum Doc {
     Json(Map<String, Value>),
     Toml(Box<DocumentMut>),
@@ -429,7 +452,7 @@ impl Doc {
     fn parse(path: &str, text: &str) -> Result<Self, ShellError> {
         let invalid = |what: &str| {
             ShellError::runtime_with_help(
-                format!("Cannot edit {path}: {what}"),
+                format!("Cannot read {path}: {what}"),
                 "AgentEnv adds servers next to your own entries, so the file must be valid first",
             )
         };
@@ -499,7 +522,19 @@ impl Doc {
                         slot.remove(key);
                     });
                     for (key, value) in wanted {
-                        slot.insert(key, Item::Value(json_to_toml(value)));
+                        let mut next = json_to_toml(value);
+                        match slot.get_mut(key) {
+                            Some(item) if toml_to_json(item) == *value => {}
+                            Some(item) => {
+                                if let Some(old) = item.as_value() {
+                                    *next.decor_mut() = old.decor().clone();
+                                }
+                                *item = Item::Value(next);
+                            }
+                            None => {
+                                slot.insert(key, Item::Value(next));
+                            }
+                        }
                     }
                 }
             }
@@ -638,7 +673,7 @@ fn read_text(path: &str, snap: &Snapshot) -> Result<String, ShellError> {
     match snap {
         None => Ok(String::new()),
         Some(SnapshotEntry::File { .. }) => String::from_utf8(snap_bytes(snap)?)
-            .map_err(|_| ShellError::runtime(format!("Cannot edit {path}: it is not UTF-8 text"))),
+            .map_err(|_| ShellError::runtime(format!("Cannot read {path}: it is not UTF-8 text"))),
         Some(_) => Err(ShellError::runtime(format!(
             "MCP config is not a regular file: {path}"
         ))),

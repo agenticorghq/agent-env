@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use clap::{ArgGroup, Args, Subcommand};
 use serde::Serialize;
 
-use crate::engine::mcp::{McpServer, unsupported_agents};
+use crate::engine::mcp::{McpServer, files_with_server, unsupported_agents};
 use crate::engine::model::active_harness_set;
 use crate::engine::project::{add_mcp_server, read_project, remove_mcp_server};
 use crate::engine::sources::Sources;
@@ -194,6 +194,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &McpArgs) -> Result<(), CliError> {
             let mut sources = Sources::default();
             let out = remove_mcp_server(&root, &catalog, name, *no_hooks, &mut sources)?;
             print_apply_output(ctx, &out)?;
+            // The removal itself is done, so a broken file of an unselected agent is not an error.
+            let kept = files_with_server(&root, name).unwrap_or_default();
+            if !kept.is_empty() {
+                ctx.note(&format!(
+                    "{name} is still in {}: AgentEnv did not write that entry, so it was kept.",
+                    kept.join(", ")
+                ));
+            }
         }
     }
     Ok(())
