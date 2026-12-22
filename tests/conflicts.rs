@@ -1029,6 +1029,29 @@ fn rebuild_lock_leaves_the_users_own_mcp_server_theirs() {
 }
 
 #[test]
+fn rebuild_lock_gets_past_a_broken_mcp_config_in_history() {
+    let twice = "{\n  \"mcpServers\": {\n    \"mine\": {\"command\": \"a\"},\n    \"mine\": {\"command\": \"b\"},";
+    let start = "{\n  \"mcpServers\": {";
+    for (from, to) in [(start, twice), ("{\n", "// Note\n{\n")] {
+        for committed in [false, true] {
+            let (tmp, cat) = merged_servers(&["claude"], |_| {}, |root| {
+                write(root, ".mcp.json", &read(root, ".mcp.json").replacen(from, to, 1));
+            });
+            let root = tmp.path();
+            git(root, &["checkout", "-q", "--ours", "--", ".mcp.json"]);
+            if committed {
+                git(root, &["checkout", "-q", "--ours", "--", SHARED_PATH]);
+                write(root, SHARED_LOCK, "{}\n");
+                commit(root, "bad merge");
+            }
+            rebuild(root, &cat, &mut Sources::default()).unwrap();
+            assert!(read(root, ".mcp.json").contains("alpha"));
+            assert_clean(root, &cat);
+        }
+    }
+}
+
+#[test]
 fn an_mcp_server_that_a_merge_left_twice_is_reported() {
     let (tmp, cat) = (repo(), offline_catalog());
     let root = tmp.path();
@@ -1036,9 +1059,13 @@ fn an_mcp_server_that_a_merge_left_twice_is_reported() {
     let text = r#"{"mcpServers": {"zeta": {"command": "mine"}, "zeta": {"command": "npx"}}}"#;
     write(root, ".mcp.json", text);
     let server = McpServer { name: "eta".into(), command: Some("npx".into()), ..Default::default() };
-    let err = add_mcp_server(root, &cat, server, false, true, &mut Sources::default()).err().unwrap();
+    let err = add_mcp_server(root, &cat, server.clone(), false, true, &mut Sources::default()).err().unwrap();
     assert!(err.to_string().contains("more than one MCP server named zeta"), "{err}");
     assert_eq!(read(root, ".mcp.json"), text);
+
+    write(root, ".mcp.json", r#"{"mcpServers": {}, "mcpServers": {}}"#);
+    let err = add_mcp_server(root, &cat, server, false, true, &mut Sources::default()).err().unwrap();
+    assert!(help_of(err).contains("Combine them"));
 }
 
 #[test]

@@ -515,9 +515,15 @@ impl Doc {
         };
         // The parser would drop all but the last one.
         if let Some(name) = repeated_server(text) {
+            let (message, help) = if name == "mcpServers" {
+                (format!("{path} has mcpServers more than once"), "Combine them into one")
+            } else {
+                let message = format!("{path} has more than one MCP server named {name}");
+                (message, "Rename or remove one of them")
+            };
             return Err(ShellError::runtime_with_help(
-                format!("{path} has more than one MCP server named {name}"),
-                "Rename or remove one of them, then run the command again",
+                message,
+                format!("{help}, then run the command again"),
             ));
         }
         if root.get("mcpServers").is_some_and(|v| !v.is_object()) {
@@ -830,10 +836,11 @@ pub fn merge_mcp_receipts(
         }
     }
     for (content, record) in committed {
-        let theirs = Doc::parse(path, &read_text(path, content)?)?;
+        // History cannot be repaired. What a broken version had is unknown, so only its record counts.
+        let theirs = read_text(path, content).and_then(|text| Doc::parse(path, &text)).ok();
         for (name, slot) in &mut entries {
             let recorded = record.and_then(|r| r.entries.as_ref()?.get(name)).is_some_and(|e| e.owned);
-            slot.owned &= recorded || theirs.get(name).is_none();
+            slot.owned &= recorded || theirs.as_ref().is_some_and(|doc| doc.get(name).is_none());
         }
     }
     let mut receipt = records[0].clone();
