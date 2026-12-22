@@ -18,7 +18,7 @@ This document records AgentEnv's reconciliation invariants, failure recovery gua
 
 ## Existing installations
 
-Do not delete a manifest or lock to reset an installation. Restore a missing file from Git or backup. Use `profile remove`, `skill remove` or an explicit empty declaration to remove resources deliberately. A damaged integrity-protected lock must be restored, not hand-edited to remove receipts.
+Do not delete a manifest or lock to reset an installation. Restore a missing file from Git or backup. Use `profile remove`, `skill remove` or an explicit empty declaration to remove resources deliberately. A damaged integrity-protected lock must be restored or rebuilt with `agent-env apply --rebuild-lock`, not hand-edited to remove receipts. The rebuild only trusts locks from Git that validate and match their declaration, and it still reports edited files.
 
 A valid schema-1 lock is migrated during apply. Pinned upstream bundles are re-read to establish a complete inventory before writing schema 2. A read-only check reports that migration is pending. Schema-2 integrity checks detect accidental merge damage; these hashes are not signatures or a security boundary against a malicious repository author.
 

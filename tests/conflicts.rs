@@ -1,0 +1,770 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use assert_cmd::cargo::cargo_bin_cmd;
+use predicates::prelude::*;
+use serde_json::Value;
+use tempfile::TempDir;
+
+use agent_env::engine::conflicts::{ConflictKind, Resolution, SavedCopies, render_diff};
+use agent_env::engine::model::{Catalog, GitSource, built_in_catalog};
+use agent_env::engine::project::{
+    ApplyFlags, ApplyOutput, ApplyProjectOptions, InstallExternalSkillArgs, SHARED_LOCK,
+    SHARED_PATH, apply_project, check_project, diff_project, install_external_skill,
+    install_project_profile, read_project, remove_project_profile,
+};
+use agent_env::engine::render::{BEGIN_MARKER, END_MARKER};
+use agent_env::engine::sources::Sources;
+use agent_env::shell::error::ShellError;
+
+const RULES: &str = ".agents/skills/architecture-rules/SKILL.md";
+
+fn try_git(dir: &Path, args: &[&str]) -> (bool, String) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git must run");
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8_lossy(&text).trim().to_string())
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let (ok, text) = try_git(dir, args);
+    assert!(ok, "git {args:?} failed: {text}");
+    text
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", message]);
+}
+
+fn repo() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    git(tmp.path(), &["init", "-q", "-b", "main"]);
+    git(tmp.path(), &["config", "user.name", "Test"]);
+    git(tmp.path(), &["config", "user.email", "test@agent-env.local"]);
+    write(tmp.path(), "README.md", "# Repo\n");
+    commit(tmp.path(), "initial");
+    tmp
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let full = root.join(rel);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(full, text).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+fn edit(root: &Path, rel: &str) {
+    let text = read(root, rel);
+    write(root, rel, &format!("{text}\nMy own line.\n"));
+}
+
+/// The built-in catalog with every skill inline, so that no test needs the network.
+fn offline_catalog() -> Catalog {
+    let mut base = built_in_catalog();
+    for (name, spec) in base.skills.iter_mut() {
+        spec.git = None;
+        spec.files = Some(BTreeMap::from([(
+            "SKILL.md".to_string(),
+            format!("---\nname: {name}\ndescription: Test skill {name}\n---\nBody for {name}.\n"),
+        )]));
+    }
+    base
+}
+
+fn set_body(cat: &mut Catalog, skill: &str, body: &str) {
+    cat.skills.get_mut(skill).unwrap().files = Some(BTreeMap::from([(
+        "SKILL.md".to_string(),
+        format!("---\nname: {skill}\ndescription: Test\n---\n{body}\n"),
+    )]));
+}
+
+fn flags(root: &Path, keep: Option<&[&str]>, overwrite: Option<&[&str]>) -> ApplyFlags {
+    let own = |l: Option<&[&str]>| l.map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    ApplyFlags {
+        no_hooks: true,
+        resolution: Resolution::new(root, own(keep).as_deref(), own(overwrite).as_deref()).unwrap(),
+    }
+}
+
+fn apply_with(
+    root: &Path,
+    cat: &Catalog,
+    keep: Option<&[&str]>,
+    overwrite: Option<&[&str]>,
+) -> Result<ApplyOutput, ShellError> {
+    let options = ApplyProjectOptions {
+        resolution: flags(root, keep, overwrite).resolution,
+        ..Default::default()
+    };
+    apply_project(root, cat, options, &mut Sources::default())
+}
+
+fn update(root: &Path, cat: &Catalog) -> Result<ApplyOutput, ShellError> {
+    let options = ApplyProjectOptions {
+        update: true,
+        ..Default::default()
+    };
+    apply_project(root, cat, options, &mut Sources::default())
+}
+
+fn rebuild(root: &Path, cat: &Catalog, sources: &mut Sources) -> Result<ApplyOutput, ShellError> {
+    let options = ApplyProjectOptions {
+        rebuild_lock: true,
+        ..Default::default()
+    };
+    apply_project(root, cat, options, sources)
+}
+
+fn install(root: &Path, cat: &Catalog, profile: &str) {
+    install_with(root, cat, profile, true).unwrap();
+}
+
+fn install_with(
+    root: &Path,
+    cat: &Catalog,
+    profile: &str,
+    flags: impl Into<ApplyFlags>,
+) -> Result<ApplyOutput, ShellError> {
+    install_project_profile(root, cat, profile, ".", flags, None, &mut Sources::default())
+}
+
+fn assert_clean(root: &Path, cat: &Catalog) {
+    let result = check_project(root, cat, false).unwrap();
+    assert!(result.clean, "unexpected drift: {:?}", result.drift);
+}
+
+/// The one saved copy of a replaced file.
+fn saved_copy(root: &Path, rel: &str) -> PathBuf {
+    let found: Vec<PathBuf> = fs::read_dir(root.join(".agents/.state/replaced"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join(rel))
+        .filter(|p| fs::symlink_metadata(p).is_ok())
+        .collect();
+    assert_eq!(found.len(), 1, "expected one saved copy of {rel}: {found:?}");
+    found[0].clone()
+}
+
+fn help_of(err: ShellError) -> String {
+    match err {
+        ShellError::Runtime { help: Some(help), .. } => help,
+        other => panic!("no help on: {other}"),
+    }
+}
+
+#[test]
+fn edited_files_block_every_command_and_are_all_named() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    edit(root, RULES);
+    let agents = read(root, "AGENTS.md").replace(END_MARKER, &format!("My rule.\n{END_MARKER}"));
+    write(root, "AGENTS.md", &agents);
+    let lock = read(root, SHARED_LOCK);
+
+    let remove = remove_project_profile(root, &cat, "rust-backend", ".", true, &mut Sources::default());
+    for result in [apply_with(root, &cat, None, None), update(root, &cat), remove] {
+        let err = result.err().expect("an edited file must block");
+        let text = err.to_string();
+        assert!(text.contains("2 files differ"), "{text}");
+        assert!(text.contains(&format!("{RULES} (edited)")), "{text}");
+        assert!(text.contains("AGENTS.md (edited)"), "{text}");
+        let help = help_of(err);
+        for word in ["agent-env diff", "--keep", "--overwrite"] {
+            assert!(help.contains(word), "{help}");
+        }
+    }
+    assert_eq!(read(root, SHARED_LOCK), lock);
+    assert!(read(root, RULES).contains("My own line."));
+}
+
+#[test]
+fn a_kept_file_stays_through_apply_update_and_profile_removal() {
+    let tmp = repo();
+    let root = tmp.path();
+    let mut cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    edit(root, RULES);
+    let mine = read(root, RULES);
+
+    let out = apply_with(root, &cat, Some(&[RULES]), None).unwrap();
+    assert!(out.file_lines.contains(&format!("[=] {RULES} (kept yours)")), "{:?}", out.file_lines);
+    assert_clean(root, &cat);
+
+    set_body(&mut cat, "architecture-rules", "New upstream text.");
+    set_body(&mut cat, "engineering-protocol", "Also new.");
+    update(root, &cat).unwrap();
+    assert_eq!(read(root, RULES), mine);
+    assert!(read(root, ".agents/skills/engineering-protocol/SKILL.md").contains("Also new."));
+    assert_clean(root, &cat);
+
+    // More edits to a kept file are the user's business, and a bare --overwrite leaves it alone.
+    edit(root, RULES);
+    assert_clean(root, &cat);
+    apply_with(root, &cat, None, Some(&[])).unwrap();
+    assert_eq!(read(root, RULES).matches("My own line.").count(), 2);
+
+    let found = diff_project(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, ConflictKind::Kept);
+    assert!(render_diff(&found, false).unwrap().contains("-New upstream text."));
+
+    remove_project_profile(root, &cat, "rust-backend", ".", true, &mut Sources::default()).unwrap();
+    assert!(read(root, RULES).contains("My own line."));
+    assert!(!root.join(".agents/skills/engineering-protocol").exists());
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn naming_a_kept_file_in_overwrite_hands_it_back_and_saves_a_copy() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    let original = read(root, RULES);
+    edit(root, RULES);
+    let mine = read(root, RULES);
+    apply_with(root, &cat, Some(&[]), None).unwrap();
+
+    apply_with(root, &cat, None, Some(&[".agents/skills/architecture-rules/"])).unwrap();
+    assert_eq!(read(root, RULES), original);
+    assert_eq!(fs::read_to_string(saved_copy(root, RULES)).unwrap(), mine);
+    assert!(!read(root, SHARED_LOCK).contains("\"kept\""));
+    assert_clean(root, &cat);
+    let status = git(root, &["status", "--porcelain", "-uall"]);
+    assert!(!status.contains(".state"), "saved copies must stay out of Git: {status}");
+}
+
+#[test]
+fn undoing_an_edit_by_hand_releases_a_kept_file() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    let original = read(root, RULES);
+    edit(root, RULES);
+    apply_with(root, &cat, Some(&[]), None).unwrap();
+
+    write(root, RULES, &original);
+    apply_with(root, &cat, None, None).unwrap();
+    assert!(!read(root, SHARED_LOCK).contains("\"kept\""));
+
+    // Deleting a kept file brings AgentEnv's version back.
+    edit(root, RULES);
+    apply_with(root, &cat, Some(&[]), None).unwrap();
+    fs::remove_file(root.join(RULES)).unwrap();
+    assert!(!check_project(root, &cat, false).unwrap().clean);
+    apply_with(root, &cat, None, None).unwrap();
+    assert_eq!(read(root, RULES), original);
+}
+
+#[test]
+fn a_path_without_a_conflict_is_rejected() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    edit(root, RULES);
+    let err = apply_with(root, &cat, Some(&["skills/architecture-rules"]), None).err().unwrap();
+    assert!(err.to_string().contains("No conflicting file at: skills/architecture-rules"), "{err}");
+    assert!(help_of(err).contains(RULES));
+}
+
+#[test]
+fn dry_run_previews_choices_without_writing() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    edit(root, RULES);
+    let mine = read(root, RULES);
+    let options = ApplyProjectOptions {
+        dry_run: true,
+        resolution: flags(root, None, Some(&[])).resolution,
+        ..Default::default()
+    };
+    let out = apply_project(root, &cat, options, &mut Sources::default()).unwrap();
+    assert!(out.file_lines.contains(&format!("[~] {RULES}")), "{:?}", out.file_lines);
+    assert_eq!(read(root, RULES), mine);
+    assert!(!root.join(".agents/.state/replaced").exists());
+}
+
+#[test]
+fn instruction_block_edits_can_be_kept_or_overwritten_without_touching_other_text() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    write(root, "AGENTS.md", "# House rules\n");
+    install(root, &cat, "rust-backend");
+    let original = read(root, "AGENTS.md");
+    let edited = original.replace(END_MARKER, &format!("My rule.\n{END_MARKER}"));
+    write(root, "AGENTS.md", &edited);
+
+    apply_with(root, &cat, Some(&["AGENTS.md"]), None).unwrap();
+    assert_eq!(read(root, "AGENTS.md"), edited);
+    assert_clean(root, &cat);
+
+    apply_with(root, &cat, None, Some(&["AGENTS.md"])).unwrap();
+    assert_eq!(read(root, "AGENTS.md"), original);
+}
+
+#[test]
+fn a_linked_instruction_file_can_be_kept() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    write(root, "AGENTS.md", "# House rules\n");
+    symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+
+    let err = install_with(root, &cat, "rust-backend", true).err().unwrap();
+    assert!(err.to_string().contains("CLAUDE.md (existing)"), "{err}");
+    assert!(!root.join(SHARED_PATH).exists());
+
+    install_with(root, &cat, "rust-backend", flags(root, Some(&[]), None)).unwrap();
+    assert_eq!(fs::read_link(root.join("CLAUDE.md")).unwrap(), Path::new("AGENTS.md"));
+    assert!(read(root, "CLAUDE.md").contains(BEGIN_MARKER));
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn an_existing_skill_with_extra_files_can_be_adopted_as_it_is() {
+    let tmp = repo();
+    let root = tmp.path();
+    let mut cat = offline_catalog();
+    write(root, RULES, "---\nname: architecture-rules\ndescription: Ours\n---\nHouse style.\n");
+    write(root, ".agents/skills/architecture-rules/refs/notes.md", "Notes\n");
+
+    let err = install_with(root, &cat, "rust-backend", true).err().unwrap();
+    assert!(err.to_string().contains(&format!("{RULES} (existing)")), "{err}");
+    assert!(err.to_string().contains("refs/notes.md (extra)"), "{err}");
+
+    let skill: &[&str] = &[".agents/skills/architecture-rules"];
+    install_with(root, &cat, "rust-backend", flags(root, Some(skill), None)).unwrap();
+    assert!(read(root, RULES).contains("House style."));
+    assert_clean(root, &cat);
+
+    set_body(&mut cat, "architecture-rules", "New upstream text.");
+    update(root, &cat).unwrap();
+    assert!(read(root, RULES).contains("House style."));
+    assert!(root.join(".agents/skills/architecture-rules/refs/notes.md").exists());
+    assert_clean(root, &cat);
+
+    // A file added later is still reported.
+    write(root, ".agents/skills/architecture-rules/refs/more.md", "More\n");
+    assert!(!check_project(root, &cat, false).unwrap().clean);
+}
+
+#[test]
+fn an_existing_skill_can_be_replaced_with_a_copy_saved() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    let notes = ".agents/skills/architecture-rules/refs/notes.md";
+    write(root, RULES, "House style.\n");
+    write(root, notes, "Notes\n");
+
+    install_with(root, &cat, "rust-backend", flags(root, None, Some(&[]))).unwrap();
+    assert!(read(root, RULES).contains("Body for architecture-rules."));
+    assert!(!root.join(notes).exists());
+    assert_eq!(fs::read_to_string(saved_copy(root, RULES)).unwrap(), "House style.\n");
+    assert_eq!(fs::read_to_string(saved_copy(root, notes)).unwrap(), "Notes\n");
+    assert_clean(root, &cat);
+
+    // It is AgentEnv's now, so removing the profile removes it.
+    remove_project_profile(root, &cat, "rust-backend", ".", true, &mut Sources::default()).unwrap();
+    assert!(!root.join(".agents/skills/architecture-rules").exists());
+}
+
+#[test]
+fn a_skill_folder_in_the_claude_directory_can_be_kept_or_replaced() {
+    let dir = ".claude/skills/architecture-rules";
+    let file = ".claude/skills/architecture-rules/SKILL.md";
+    let cat = offline_catalog();
+
+    let tmp = repo();
+    let root = tmp.path();
+    write(root, file, "Mine\n");
+    let err = install_with(root, &cat, "rust-backend", true).err().unwrap();
+    assert!(err.to_string().contains(&format!("{dir} (existing)")), "{err}");
+    install_with(root, &cat, "rust-backend", flags(root, Some(&[dir]), None)).unwrap();
+    assert_eq!(read(root, file), "Mine\n");
+    assert!(root.join(RULES).exists());
+    assert_clean(root, &cat);
+    apply_with(root, &cat, None, None).unwrap();
+    let found = diff_project(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!((found[0].path.as_str(), found[0].kind), (dir, ConflictKind::Kept));
+    assert_eq!(render_diff(&found, false).unwrap(), "");
+
+    apply_with(root, &cat, None, Some(&[dir])).unwrap();
+    assert!(fs::symlink_metadata(root.join(dir)).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(saved_copy(root, file)).unwrap(), "Mine\n");
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn moved_directories_return_after_a_failed_apply() {
+    let tmp = repo();
+    let root = tmp.path();
+    write(root, ".claude/skills/mine/SKILL.md", "Mine\n");
+    let mut saved = SavedCopies::new(".agents/.state");
+    saved.move_directory(root, ".claude/skills/mine").unwrap();
+    assert!(!root.join(".claude/skills/mine").exists());
+    saved.restore_directories(root).unwrap();
+    assert_eq!(read(root, ".claude/skills/mine/SKILL.md"), "Mine\n");
+}
+
+// --- Skills from Git ---
+
+struct Upstream {
+    dir: TempDir,
+}
+
+impl Upstream {
+    fn new() -> Self {
+        let dir = repo();
+        write(dir.path(), "skills/ext/SKILL.md", "---\nname: ext\ndescription: Ext\n---\nOne.\n");
+        write(dir.path(), "skills/ext/refs/same.md", "Same in every version\n");
+        commit(dir.path(), "one");
+        Self { dir }
+    }
+
+    fn head(&self) -> String {
+        git(self.dir.path(), &["rev-parse", "HEAD"])
+    }
+
+    fn release(&self, body: &str) -> String {
+        write(
+            self.dir.path(),
+            "skills/ext/SKILL.md",
+            &format!("---\nname: ext\ndescription: Ext\n---\n{body}\n"),
+        );
+        commit(self.dir.path(), body);
+        self.head()
+    }
+
+    fn sources(&self) -> Sources {
+        let url = format!("file://{}", self.dir.path().display());
+        Sources::new(Some(Arc::new(move |_: &str| url.clone())))
+    }
+}
+
+fn unreachable_sources() -> Sources {
+    Sources::new(Some(Arc::new(|_: &str| "file:///nonexistent/agent-env".to_string())))
+}
+
+fn install_ext(root: &Path, cat: &Catalog, up: &Upstream, skill: &str) -> Result<ApplyOutput, ShellError> {
+    install_external_skill(
+        root,
+        cat,
+        InstallExternalSkillArgs {
+            repo: "example/skills",
+            skill,
+            source_path: "skills/ext",
+            revision: Some(&up.head()),
+            path: ".",
+            manual: false,
+            local: false,
+            no_hooks: true,
+        },
+        &mut up.sources(),
+    )
+}
+
+#[test]
+fn keeping_an_edited_git_skill_needs_no_network() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    let up = Upstream::new();
+    install_ext(root, &cat, &up, "ext").unwrap();
+    let file = ".agents/skills/ext/SKILL.md";
+    edit(root, file);
+
+    let apply = |keep: Option<&[&str]>, sources: &mut Sources| {
+        let options = ApplyProjectOptions {
+            resolution: flags(root, keep, None).resolution,
+            ..Default::default()
+        };
+        apply_project(root, &cat, options, sources)
+    };
+    let err = apply(None, &mut unreachable_sources()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{file} (edited)")), "{err}");
+    apply(Some(&[]), &mut unreachable_sources()).unwrap();
+    apply(None, &mut unreachable_sources()).unwrap();
+    assert_clean(root, &cat);
+
+    let found = diff_project(root, &cat, &mut up.sources()).unwrap();
+    assert!(render_diff(&found, false).unwrap().contains("+My own line."));
+}
+
+#[test]
+fn a_wrong_skill_name_is_answered_with_the_right_one() {
+    let tmp = repo();
+    let up = Upstream::new();
+    let err = install_ext(tmp.path(), &offline_catalog(), &up, "extra").err().unwrap();
+    assert!(err.to_string().contains("expected `extra`"), "{err}");
+    assert!(err.to_string().contains("name: ext`"), "{err}");
+    assert!(help_of(err).contains("Use `ext`"));
+}
+
+// --- Branch merges ---
+
+/// Two branches that each install one profile, merged with conflicts.
+fn merged_profiles(cat: &Catalog, first: &str, second: &str) -> TempDir {
+    let tmp = repo();
+    let root = tmp.path();
+    git(root, &["checkout", "-q", "-b", "other"]);
+    install(root, cat, second);
+    commit(root, "second");
+    git(root, &["checkout", "-q", "main"]);
+    install(root, cat, first);
+    commit(root, "first");
+    let (ok, text) = try_git(root, &["merge", "other"]);
+    assert!(!ok && text.contains("CONFLICT"), "the merge must conflict: {text}");
+    tmp
+}
+
+fn profiles(root: &Path) -> Vec<String> {
+    let manifest: Value = serde_json::from_str(&read(root, SHARED_PATH)).unwrap();
+    let list = manifest["components"]["."].as_array().unwrap();
+    list.iter().map(|v| v.as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn rebuild_lock_finishes_a_merge_of_two_profiles() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+
+    let err = read_project(root).err().unwrap();
+    assert!(err.to_string().contains("Unresolved merge conflict"), "{err}");
+    assert!(help_of(err).contains("--rebuild-lock"));
+
+    let out = rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert!(out.summary.contains("HEAD and MERGE_HEAD"), "{}", out.summary);
+    assert_eq!(profiles(root), ["rust-backend", "react"]);
+    let agents = read(root, "AGENTS.md");
+    assert!(!agents.contains("<<<<<<<") && !agents.contains(">>>>>>>"), "{agents}");
+    assert_clean(root, &cat);
+    commit(root, "merge");
+
+    // The result is the same as installing both profiles in one place.
+    let plain = repo();
+    install(plain.path(), &cat, "rust-backend");
+    install(plain.path(), &cat, "react");
+    assert_eq!(agents, read(plain.path(), "AGENTS.md"));
+    assert_eq!(read(root, SHARED_LOCK), read(plain.path(), SHARED_LOCK));
+
+    // AgentEnv still owns everything: removing both profiles leaves nothing behind.
+    for p in ["rust-backend", "react"] {
+        remove_project_profile(root, &cat, p, ".", true, &mut Sources::default()).unwrap();
+    }
+    assert!(!root.join("AGENTS.md").exists());
+    assert_eq!(fs::read_dir(root.join(".agents/skills")).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[test]
+fn rebuild_lock_repairs_a_bad_merge_that_was_already_committed() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    git(root, &["checkout", "-q", "--ours", "--", "."]);
+    let manifest = read(root, SHARED_PATH).replace("\"rust-backend\"", "\"rust-backend\", \"react\"");
+    write(root, SHARED_PATH, &manifest);
+    write(root, SHARED_LOCK, &read(root, SHARED_LOCK).replacen("\"owned\": true", "\"owned\": false", 1));
+    commit(root, "bad merge");
+
+    let err = read_project(root).err().unwrap();
+    assert!(err.to_string().contains("Lock integrity mismatch"), "{err}");
+    assert!(help_of(err).contains("--rebuild-lock"));
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!(profiles(root), ["rust-backend", "react"]);
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn rebuild_lock_uses_the_index_after_a_squash_merge() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    git(root, &["merge", "--abort"]);
+    assert!(!try_git(root, &["merge", "--squash", "other"]).0);
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!(profiles(root), ["rust-backend", "react"]);
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn rebuild_lock_restores_a_damaged_lock_and_still_reports_edits() {
+    let tmp = repo();
+    let root = tmp.path();
+    let cat = offline_catalog();
+    install(root, &cat, "rust-backend");
+    commit(root, "install");
+    let lock = read(root, SHARED_LOCK);
+    write(root, SHARED_LOCK, "{");
+    edit(root, RULES);
+
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{RULES} (edited)")), "{err}");
+    git(root, &["checkout", "--", RULES]);
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_eq!(read(root, SHARED_LOCK), lock);
+}
+
+#[test]
+fn rebuild_lock_leaves_conflicts_in_the_users_own_text_alone() {
+    let cat = offline_catalog();
+    let tmp = repo();
+    let root = tmp.path();
+    write(root, "AGENTS.md", "# House rules\n");
+    install(root, &cat, "rust-backend");
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    write(root, "AGENTS.md", &read(root, "AGENTS.md").replace("House", "Their"));
+    commit(root, "theirs");
+    git(root, &["checkout", "-q", "main"]);
+    write(root, "AGENTS.md", &read(root, "AGENTS.md").replace("House", "Our"));
+    commit(root, "ours");
+    assert!(!try_git(root, &["merge", "other"]).0);
+
+    let conflicted = read(root, "AGENTS.md");
+    let err = rebuild(root, &cat, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("outside the AgentEnv block: AGENTS.md"), "{err}");
+    assert_eq!(read(root, "AGENTS.md"), conflicted);
+}
+
+#[test]
+fn rebuild_lock_never_reuses_half_of_a_git_skill() {
+    let cat = offline_catalog();
+    let up = Upstream::new();
+    let tmp = repo();
+    let root = tmp.path();
+    install_ext(root, &cat, &up, "ext").unwrap();
+    commit(root, "base");
+
+    // Each branch moves the skill to a different commit, as `skill update` does.
+    let pin = |revision: &str| {
+        let cur = read_project(root).unwrap();
+        let mut shared = cur.shared.clone();
+        shared.skills[0].git = GitSource {
+            revision: revision.to_string(),
+            ..shared.skills[0].git.clone()
+        };
+        let options = ApplyProjectOptions {
+            shared: Some(shared),
+            ..Default::default()
+        };
+        apply_project(root, &cat, options, &mut up.sources()).unwrap();
+    };
+    let (two, three) = (up.release("Two."), up.release("Three."));
+    git(root, &["checkout", "-q", "-b", "other"]);
+    pin(&two);
+    commit(root, "two");
+    git(root, &["checkout", "-q", "main"]);
+    pin(&three);
+    commit(root, "three");
+    assert!(!try_git(root, &["merge", "other"]).0);
+
+    let err = rebuild(root, &cat, &mut up.sources()).err().unwrap();
+    assert!(err.to_string().contains("Both branches changed skill ext"), "{err}");
+
+    git(root, &["checkout", "-q", "--theirs", "--", SHARED_PATH]);
+    rebuild(root, &cat, &mut up.sources()).unwrap();
+    assert!(read(root, ".agents/skills/ext/SKILL.md").contains("Two."));
+    assert!(root.join(".agents/skills/ext/refs/same.md").exists());
+    assert_clean(root, &cat);
+}
+
+// --- Command line ---
+
+fn cli(home: &Path, root: &Path, args: &[&str]) -> assert_cmd::assert::Assert {
+    cargo_bin_cmd!("agent-env")
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .current_dir(root)
+        .args(args)
+        .assert()
+}
+
+#[test]
+fn cli_diff_keep_and_overwrite() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    let root = tmp.path();
+    cli(home.path(), root, &["profile", "install", "rust-backend", "--no-hooks"]).success();
+    cli(home.path(), root, &["diff"])
+        .success()
+        .stdout(predicate::str::contains("No file differs"));
+    edit(root, RULES);
+
+    cli(home.path(), root, &["diff"]).success().stdout(
+        predicate::str::contains(format!("[edited] {RULES}"))
+            .and(predicate::str::contains(format!("--- agent-env/{RULES}")))
+            .and(predicate::str::contains(format!("+++ yours/{RULES}")))
+            .and(predicate::str::contains("\n+My own line.\n")),
+    );
+    let json = cli(home.path(), root, &["diff", "--json", RULES]).success();
+    let rows: Value = serde_json::from_slice(&json.get_output().stdout).unwrap();
+    assert_eq!(rows["files"][0]["path"], RULES);
+    assert_eq!(rows["files"][0]["status"], "edited");
+
+    cli(home.path(), root, &["apply", "--no-hooks"])
+        .code(2)
+        .stderr(predicate::str::contains("--keep").and(predicate::str::contains("--overwrite")));
+    cli(home.path(), root, &["apply", "--no-hooks", "--keep", "--overwrite"]).code(2);
+    cli(home.path(), root, &["apply", "--check", "--keep"]).code(2);
+    cli(home.path(), root, &["apply", "--no-hooks", "--keep", RULES]).success();
+    cli(home.path(), root, &["apply", "--check"]).success();
+    cli(home.path(), root, &["info"])
+        .success()
+        .stdout(predicate::str::contains(format!("kept {RULES}")));
+    cli(home.path(), root, &["apply", "--no-hooks", "--overwrite", RULES])
+        .success()
+        .stdout(predicate::str::contains("saved in .agents/.state/replaced/"));
+    assert!(!read(root, RULES).contains("My own line."));
+}
+
+#[test]
+fn cli_suggests_the_closest_name() {
+    let home = TempDir::new().unwrap();
+    let tmp = repo();
+    for (args, expected) in [
+        (vec!["profile", "install", "rust-bakcend"], "Did you mean `rust-backend`?"),
+        (vec!["profile", "show", "raect"], "Did you mean `react`?"),
+        (vec!["skill", "show", "architecture-rule"], "Did you mean `architecture-rules`?"),
+    ] {
+        cli(home.path(), tmp.path(), &args)
+            .code(2)
+            .stderr(predicate::str::contains(expected));
+    }
+    cli(home.path(), tmp.path(), &["profile", "install", "something-else"])
+        .code(2)
+        .stderr(predicate::str::contains("Did you mean").not());
+}
+
+#[test]
+fn root_personas_do_not_mention_a_dot() {
+    let tmp = repo();
+    install(tmp.path(), &offline_catalog(), "rust-backend");
+    let agents = read(tmp.path(), "AGENTS.md");
+    assert!(!agents.contains("Component: ."), "{agents}");
+    for entry in fs::read_dir(tmp.path().join(".claude/agents")).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!text.contains("Component: .") && !text.contains("for .\n"), "{text}");
+        assert!(text.contains("verification for the whole repository."), "{text}");
+    }
+}

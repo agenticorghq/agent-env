@@ -187,10 +187,10 @@ pub fn safe_path(root: &Path, rel: &str) -> Result<PathBuf, ShellError> {
         cur.push(part);
         if let Some(st) = lstat(&cur)?
             && (!st.is_dir() || st.file_type().is_symlink()) {
-                return Err(ShellError::runtime(format!(
-                    "Unsafe parent: {}",
-                    cur.display()
-                )));
+                return Err(ShellError::runtime_with_help(
+                    format!("Unsafe parent: {}", cur.display()),
+                    "This is a link or a file, and AgentEnv only writes inside real directories. Move it out of the way and run the command again",
+                ));
             }
     }
     Ok(root.join(rel))

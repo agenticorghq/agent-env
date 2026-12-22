@@ -598,7 +598,7 @@ fn transaction_rollback_and_recover_restore_original_files() {
         std::any::type_name::<NativePlugin>(),
         std::any::type_name::<Skill>(),
         seal_lock,
-        install_project_plugin,
+        install_project_plugin::<bool>,
     );
 }
 

@@ -3,18 +3,17 @@ use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::engine::model::validate_id;
+use crate::engine::model::{unknown_name, validate_id};
 use crate::engine::project::{
     InstallExternalSkillArgs, install_external_skill, remove_external_skill,
 };
 use crate::engine::sources::Sources;
 use crate::error::CliError;
 use crate::features::{
-    complete_skills, load_active_catalog, print_apply_output, refresh_completion_caches,
-    require_git_root,
+    ChangeArgs, complete_skills, load_active_catalog, print_apply_output,
+    refresh_completion_caches, require_git_root,
 };
 use crate::shell::context::ExecutionContext;
-use crate::shell::error::ShellError;
 use crate::shell::output::{ToTableRow, render_list};
 
 #[derive(Debug, Args)]
@@ -65,9 +64,8 @@ pub enum SkillCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Remove a declared external skill from the repository
@@ -84,9 +82,8 @@ pub enum SkillCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -158,7 +155,9 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             let spec = catalog
                 .skills
                 .get(&id_name)
-                .ok_or_else(|| ShellError::runtime(format!("Unknown skill: {id_name}")))?;
+                .ok_or_else(|| {
+                    unknown_name("skill", &id_name, catalog.skills.keys(), "agent-env skill list")
+                })?;
             let source_label = if catalog.overlay.custom_skills.contains(&id_name) {
                 "custom"
             } else if catalog.overlay.overridden_skills.contains(&id_name) {
@@ -222,9 +221,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             path,
             manual,
             local,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
             let out = install_external_skill(
@@ -238,7 +238,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                     path,
                     manual: *manual,
                     local: *local,
-                    no_hooks: *no_hooks,
+                    no_hooks: flags,
                 },
                 &mut sources,
             )?;
@@ -249,9 +249,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             name,
             path,
             local,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let catalog = load_active_catalog()?;
             let mut sources = Sources::default();
             let out = remove_external_skill(
@@ -260,7 +261,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 name,
                 path,
                 *local,
-                *no_hooks,
+                flags,
                 &mut sources,
             )?;
             print_apply_output(ctx, &out)?;

@@ -1,26 +1,30 @@
+use std::io::Write;
+
 use clap::Args;
 use serde_json::json;
 
+use crate::engine::conflicts::{ConflictKind, Resolution, render_diff};
 use crate::engine::model::parse_harness_list;
 use crate::engine::project::{
-    ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, inspect_project,
+    ApplyProjectOptions, REPO_STATE, apply_project_with_hooks, check_project, diff_project, inspect_project,
     set_project_harnesses,
 };
 use crate::engine::sources::Sources;
 use crate::error::CliError;
-use crate::features::{load_active_catalog, print_apply_output, require_git_root};
+use crate::features::{ChangeArgs, load_active_catalog, print_apply_output, require_git_root};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{recover, with_lock};
+use crate::shell::terminal::sanitize;
 
 #[derive(Debug, Args)]
 pub struct ApplyArgs {
     /// Check read-only observed drift (exits 0 clean, 1 drift, 2 error)
-    #[arg(long, conflicts_with_all = ["validate", "dry_run", "harnesses"])]
+    #[arg(long, conflicts_with_all = ["validate", "dry_run", "harnesses", "keep", "overwrite"])]
     pub check: bool,
 
     /// Validate declarations and persisted recipe/inventory integrity
-    #[arg(long, conflicts_with_all = ["check", "dry_run", "harnesses"])]
+    #[arg(long, conflicts_with_all = ["check", "dry_run", "harnesses", "keep", "overwrite"])]
     pub validate: bool,
 
     /// Preview planned file changes without mutating disk or running hooks
@@ -31,9 +35,19 @@ pub struct ApplyArgs {
     #[arg(long, value_name = "list", conflicts_with_all = ["check", "validate"])]
     pub harnesses: Option<String>,
 
-    /// Skip post-apply Gortex tracking hook
-    #[arg(long)]
-    pub no_hooks: bool,
+    /// After a branch merge, combine both branches' declarations and rebuild the lock from Git
+    #[arg(long, conflicts_with_all = ["check", "validate", "harnesses"])]
+    pub rebuild_lock: bool,
+
+    #[command(flatten)]
+    pub change: ChangeArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Limit the output to these files or folders, relative to the repository root
+    #[arg(value_name = "path")]
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -42,9 +56,8 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip post-apply Gortex tracking hook
-    #[arg(long)]
-    pub no_hooks: bool,
+    #[command(flatten)]
+    pub change: ChangeArgs,
 }
 
 #[derive(Debug, Args)]
@@ -92,6 +105,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
         return if res.clean { Ok(()) } else { Err(CliError::Drift) };
     }
 
+    let flags = args.change.flags(&root)?;
     let mut sources = Sources::default();
     let out = if let Some(ref raw_h) = args.harnesses {
         let parsed = parse_harness_list(raw_h)?;
@@ -101,7 +115,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
             &parsed,
             false,
             args.dry_run,
-            args.no_hooks,
+            flags,
             &mut sources,
         )?
     } else {
@@ -111,7 +125,9 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
             ApplyProjectOptions {
                 update: false,
                 dry_run: args.dry_run,
-                no_hooks: args.no_hooks,
+                no_hooks: flags.no_hooks,
+                resolution: flags.resolution,
+                rebuild_lock: args.rebuild_lock,
                 ..Default::default()
             },
             &mut sources,
@@ -123,6 +139,7 @@ pub fn run_apply(ctx: &mut ExecutionContext, args: &ApplyArgs) -> Result<(), Cli
 
 pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), CliError> {
     let root = require_git_root()?;
+    let flags = args.change.flags(&root)?;
     let catalog = load_active_catalog()?;
     let mut sources = Sources::default();
     let out = apply_project_with_hooks(
@@ -131,12 +148,66 @@ pub fn run_update(ctx: &mut ExecutionContext, args: &UpdateArgs) -> Result<(), C
         ApplyProjectOptions {
             update: true,
             dry_run: args.dry_run,
-            no_hooks: args.no_hooks,
+            no_hooks: flags.no_hooks,
+            resolution: flags.resolution,
             ..Default::default()
         },
         &mut sources,
     )?;
     print_apply_output(ctx, &out)?;
+    Ok(())
+}
+
+pub fn run_diff(ctx: &mut ExecutionContext, args: &DiffArgs) -> Result<(), CliError> {
+    let root = require_git_root()?;
+    let filter = Resolution::new(&root, Some(&args.paths), None)?;
+    let catalog = load_active_catalog()?;
+    let mut found = diff_project(&root, &catalog, &mut Sources::default())?;
+    let known = found.iter().map(|c| c.path.clone()).collect();
+    let unmatched = filter.unmatched(&known);
+    found.retain(|c| filter.selects(&c.path));
+    if ctx.json {
+        let rows: Vec<_> = found
+            .iter()
+            .map(|c| Ok(json!({ "path": c.path, "status": c.kind, "diff": render_diff(std::slice::from_ref(c), false)? })))
+            .collect::<Result<_, ShellError>>()?;
+        ctx.write_json(&json!({ "root": root.to_string_lossy(), "files": rows }))?;
+        return Ok(());
+    }
+    if ctx.quiet {
+        for c in &found {
+            ctx.println_out(&sanitize(&c.path))?;
+        }
+        return Ok(());
+    }
+    if !unmatched.is_empty() {
+        ctx.note(&format!("No differences at: {}", unmatched.join(", ")));
+    }
+    if found.is_empty() {
+        ctx.println_out("No file differs from what AgentEnv would write.")?;
+        return Ok(());
+    }
+    for c in &found {
+        let note = match c.kind {
+            ConflictKind::Edited => "you changed this file after AgentEnv wrote it",
+            ConflictKind::Existing if c.actual.is_none() => {
+                "this folder was here before and stands where AgentEnv would write"
+            }
+            ConflictKind::Existing => "this file was here before AgentEnv",
+            ConflictKind::Extra => "AgentEnv does not write this file, but it is inside a managed skill",
+            ConflictKind::Kept => "you chose to keep your version; use --overwrite with this path to undo",
+        };
+        ctx.println_out(&format!("[{}] {}: {note}", c.kind.label(), sanitize(&c.path)))?;
+    }
+    let color = match anstream::ColorChoice::global() {
+        anstream::ColorChoice::Auto => ctx.stdout_is_tty,
+        choice => choice != anstream::ColorChoice::Never,
+    };
+    // Written raw: the text is the user's own files and Git's colors.
+    let diff = render_diff(&found, color)?;
+    if !diff.is_empty() {
+        write!(ctx.out(), "\n{diff}").map_err(ShellError::from)?;
+    }
     Ok(())
 }
 
@@ -225,6 +296,9 @@ pub fn run_info(ctx: &mut ExecutionContext, args: &InfoArgs) -> Result<(), CliEr
     }
     for d in &data.drift {
         ctx.println_out(&format!("drift {} {}", d.path, d.status))?;
+    }
+    for p in &data.kept {
+        ctx.println_out(&format!("kept {p}"))?;
     }
     for p in &data.native_pending {
         ctx.println_out(&format!("pending {p}"))?;

@@ -447,10 +447,7 @@ pub fn validate_skill(s: &Skill) -> Result<(), ShellError> {
                 ))
             })?;
             if fm.name.as_deref() != Some(s.name.as_str()) {
-                return Err(ShellError::runtime(format!(
-                    "Inline SKILL.md frontmatter name mismatch: {}",
-                    s.name
-                )));
+                return Err(skill_name_mismatch(&s.name, fm.name.as_deref()));
             }
         }
         _ => return Err(ShellError::runtime("Invalid skill recipe fields")),
@@ -536,6 +533,43 @@ pub fn validate_manifest(m: &Manifest, local: bool) -> Result<(), ShellError> {
     Ok(())
 }
 
+/// The name that a skill is requested or stored under must be the one its SKILL.md declares.
+pub fn skill_name_mismatch(expected: &str, declared: Option<&str>) -> ShellError {
+    match declared {
+        Some(actual) => ShellError::runtime_with_help(
+            format!("Skill name mismatch: expected `{expected}`, but its SKILL.md says `name: {actual}`"),
+            format!("Use `{actual}` as the skill name, or change the name in SKILL.md if the skill is yours"),
+        ),
+        None => ShellError::runtime_with_help(
+            format!("Skill name missing: the SKILL.md for `{expected}` has no `name` in its frontmatter"),
+            format!("Add `name: {expected}` to the frontmatter"),
+        ),
+    }
+}
+
+/// An error for a name that is not in the catalog, with the closest known name if there is one.
+pub fn unknown_name<'a>(
+    kind: &str,
+    name: &str,
+    known: impl IntoIterator<Item = &'a String>,
+    list_command: &str,
+) -> ShellError {
+    let limit = (name.chars().count() / 3).max(1);
+    let closest = known
+        .into_iter()
+        .map(|k| (strsim::osa_distance(name, k), k))
+        .filter(|(distance, _)| *distance <= limit)
+        .min();
+    let list = format!("`{list_command}` shows every name");
+    ShellError::runtime_with_help(
+        format!("Unknown {kind}: {name}"),
+        match closest {
+            Some((_, k)) => format!("Did you mean `{k}`? {list}"),
+            None => list,
+        },
+    )
+}
+
 pub struct ExpandedProfile {
     pub profiles: Vec<String>,
     pub skills: Vec<String>,
@@ -578,7 +612,9 @@ pub fn expand(catalog: &Catalog, names: &[String]) -> Result<ExpandedProfile, Sh
         let p = catalog
             .profiles
             .get(name)
-            .ok_or_else(|| ShellError::runtime(format!("Unknown profile: {name}")))?;
+            .ok_or_else(|| {
+                unknown_name("profile", name, catalog.profiles.keys(), "agent-env profile list")
+            })?;
         active.insert(name.to_string());
         for parent in &p.extends {
             visit(
@@ -600,7 +636,7 @@ pub fn expand(catalog: &Catalog, names: &[String]) -> Result<ExpandedProfile, Sh
         visited.push(name.to_string());
         for s in &p.skills {
             if !catalog.skills.contains_key(s) {
-                return Err(ShellError::runtime(format!("Unknown skill: {s}")));
+                return Err(unknown_name("skill", s, catalog.skills.keys(), "agent-env skill list"));
             }
             if skills_set.insert(s.clone()) {
                 skills.push(s.clone());
@@ -608,7 +644,12 @@ pub fn expand(catalog: &Catalog, names: &[String]) -> Result<ExpandedProfile, Sh
         }
         for a in &p.agents {
             if !catalog.specialists.contains_key(a) {
-                return Err(ShellError::runtime(format!("Unknown specialist: {a}")));
+                return Err(unknown_name(
+                    "specialist",
+                    a,
+                    catalog.specialists.keys(),
+                    "agent-env persona list",
+                ));
             }
             if agents_set.insert(a.clone()) {
                 agents.push(a.clone());

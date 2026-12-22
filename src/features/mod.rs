@@ -8,18 +8,45 @@ pub mod repo;
 pub mod skill;
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use clap::Args;
 use clap_complete::engine::CompletionCandidate;
 use serde_json::{Map, Value};
 
 use crate::engine::catalog::load_catalog;
+use crate::engine::conflicts::Resolution;
 use crate::engine::global::global_root;
 use crate::engine::model::{Catalog, built_in_catalog, validate_id};
-use crate::engine::project::{ApplyOutput, git_root};
+use crate::engine::project::{ApplyFlags, ApplyOutput, git_root};
 use crate::shell::cache::{CachedCandidate, read_candidates, write_candidates};
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
+
+/// Options shared by every command that changes repository files.
+#[derive(Debug, Args)]
+pub struct ChangeArgs {
+    /// Keep your version of conflicting files (all of them, or only these paths or folders)
+    #[arg(long, value_name = "path", num_args = 0..)]
+    pub keep: Option<Vec<String>>,
+
+    /// Replace conflicting files with AgentEnv's version after saving a copy (all, or only these paths or folders)
+    #[arg(long, value_name = "path", num_args = 0..)]
+    pub overwrite: Option<Vec<String>>,
+
+    /// Skip post-apply Gortex tracking hook
+    #[arg(long)]
+    pub no_hooks: bool,
+}
+
+impl ChangeArgs {
+    pub fn flags(&self, root: &Path) -> Result<ApplyFlags, ShellError> {
+        Ok(ApplyFlags {
+            no_hooks: self.no_hooks,
+            resolution: Resolution::new(root, self.keep.as_deref(), self.overwrite.as_deref())?,
+        })
+    }
+}
 
 pub fn load_active_catalog() -> Result<Catalog, ShellError> {
     let root = global_root()?;

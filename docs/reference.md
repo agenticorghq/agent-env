@@ -23,6 +23,9 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | Command | Effect |
 | --- | --- |
 | `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, or `all`; `--check` exits `0/1/2`) |
+| `agent-env apply --rebuild-lock [--dry-run]` | After a branch merge, combine both branches' declarations and rebuild the lock from Git ([details](#merging-branches)) |
+| `agent-env diff [path...] [--json]` | Compare managed files that you changed with AgentEnv's version |
+| `--keep [path...]` / `--overwrite [path...]` on `apply`, `update`, and repo `profile`, `skill` and `plugin` `install`/`remove` | Settle files that differ from what AgentEnv would write ([details](#when-a-file-conflicts)) |
 | `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agent-env/catalog.json`) |
 | `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
 | `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
@@ -133,10 +136,49 @@ repo/
 ```
 
 - **Shared files** are committed; **local files** (`--local`) live under `.agents/.local/` with git-ignored `agent-env-local-*` aliases in `.git/info/exclude`.
-- **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten. Missing declarations with existing locks fail safely instead of pruning.
+- **Safe by default:** Existing unmanaged files and externally modified managed files are never overwritten unless you ask for it with `--overwrite`. Missing declarations with existing locks fail safely instead of pruning.
 - **Global files** live under `~/.agent-env/` (`catalog.json`, `global.lock.json`, `library/`, `.state/`), `~/.local/bin/agent-env` (plus `~/.local/bin/agent-env.previous` backup), `~/.agents/skills/` (linked into `~/.claude/skills/`, `~/.gemini/config/skills/`, and `~/.gemini/antigravity-cli/skills/`), `~/.cargo/config.toml` (when tools are enabled), and marked blocks in `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.gemini/GEMINI.md`.
 
 ---
+
+## When a file conflicts
+
+AgentEnv stops, changes nothing, and lists every file that differs from what it would write:
+
+| Listed as | Meaning |
+| --- | --- |
+| `edited` | You changed a file that AgentEnv wrote |
+| `existing` | A file or folder was already there, such as your own skill with the same name |
+| `extra` | A file inside a managed skill that AgentEnv does not write |
+
+Look at the differences, then run the same command again with your choice:
+
+```sh
+agent-env diff                                              # Lines with - are AgentEnv's, lines with + are yours
+agent-env apply --keep .agents/skills/ui/SKILL.md           # Keep yours
+agent-env apply --overwrite                                 # Take AgentEnv's version of everything else
+agent-env profile install react --keep .agents/skills/ui    # Install a profile around a skill you already have
+```
+
+- Without paths, a flag covers every conflicting file. With paths (files or folders, relative to the repository root), it covers only those, and a longer path wins over a shorter one.
+- **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If you remove the profile, a kept file stays on disk.
+- **Overwritten files are saved first** under `.agents/.state/replaced/`, which Git ignores.
+- Files inside a plugin package are validated as a whole, so they can only be overwritten.
+- These flags work on repository files. For a changed file in your home directory, move your version away and run `agent-env machine apply` again.
+- A lock with kept files needs an AgentEnv version that has these flags; older versions report `Invalid receipt`.
+
+## Merging branches
+
+When two branches both change profiles or skills, Git reports conflicts in `.agents/env.json`, `.agents/env.lock.json` and `AGENTS.md`. The lock is sealed with a checksum, so do not merge it by hand. Instead run:
+
+```sh
+agent-env apply --rebuild-lock
+git add -A && git commit
+```
+
+This combines the declarations of both branches, reuses the versions that each branch had pinned, and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge was committed, and on a lock that was damaged some other way.
+
+It stops and asks you to decide when both branches changed the same skill or plugin, or when there is a conflict in your own text around the AgentEnv block. Generated files that Git had combined are saved under `.agents/.state/replaced/` before they are replaced.
 
 ## Shell completion
 

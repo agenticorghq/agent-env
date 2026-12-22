@@ -16,7 +16,7 @@ Read exact input bytes and capture their snapshots before source preparation. Th
 
 Missing declarations with prior locks or native ownership are blockers. An intentionally empty declaration or explicit remove command authorizes removal. Schema-2 locks validate the complete recipe and file inventory and carry a consistency digest. Valid schema-1 locks require a verified migration; source bundles are re-read rather than trusting a possibly incomplete set of surviving receipts. This digest detects accidental corruption, not a malicious author who can replace both data and hashes.
 
-Differing unmanaged files and externally modified managed content are preserved and reported. Matching pre-existing content remains observed, not owned. An instruction block recreated by AgentEnv becomes owned without claiming unrelated surrounding text. Shared locks are portable; native receipts and recovery state are machine/worktree-local.
+Differing unmanaged files and externally modified managed content are preserved and reported. Matching pre-existing content remains observed, not owned. An instruction block recreated by AgentEnv becomes owned without claiming unrelated surrounding text. `conflicts.rs` holds the user's `--keep` and `--overwrite` choices: a kept file stays in the lock with `"kept": true` and is exempt from drift, and replaced content is copied to `.agents/.state/replaced/` first. `lock_recovery.rs` rebuilds the shared lock from the valid locks on each side of a merge. Shared locks are portable; native receipts and recovery state are machine/worktree-local.
 
 ## Local-only content
 

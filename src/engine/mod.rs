@@ -1,6 +1,8 @@
 pub mod catalog;
+pub mod conflicts;
 pub mod git_exclude;
 pub mod global;
+pub mod lock_recovery;
 pub mod model;
 pub mod plugins;
 pub mod project;

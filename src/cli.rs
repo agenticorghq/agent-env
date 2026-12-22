@@ -46,6 +46,9 @@ pub enum Command {
     /// Reconcile the current Git repository/worktree using its saved recipe
     Apply(repo::ApplyArgs),
 
+    /// Compare managed files that you changed with AgentEnv's version
+    Diff(repo::DiffArgs),
+
     /// Refresh saved repository recipes from the active catalog
     Update(repo::UpdateArgs),
 

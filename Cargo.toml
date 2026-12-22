@@ -29,6 +29,7 @@ tempfile = "3.20"
 sha2 = "0.10"
 hex = "0.4"
 regex = "1.11"
+strsim = "0.11"
 
 [build-dependencies]
 serde_json = { version = "1.0", features = ["preserve_order"] }

@@ -70,6 +70,7 @@ fn main() -> ExitCode {
         Command::SelfInstall(args) => features::completion::run_self_install(&args),
         Command::Completion(args) => features::completion::run_completion(&mut ctx, &args),
         Command::Apply(args) => features::repo::run_apply(&mut ctx, &args),
+        Command::Diff(args) => features::repo::run_diff(&mut ctx, &args),
         Command::Update(args) => features::repo::run_update(&mut ctx, &args),
         Command::Info(args) => features::repo::run_info(&mut ctx, &args),
         Command::Recover => features::repo::run_recover(&mut ctx),

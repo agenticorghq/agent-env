@@ -207,9 +207,11 @@ pub fn merge_catalog(base: &Catalog, overlay: Option<&Value>) -> Result<Catalog,
             if !raw_obj.contains_key("name") {
                 raw_obj.insert("name".to_string(), Value::String(name.clone()));
             }
-            if raw_obj.get("name").and_then(|v| v.as_str()) != Some(name.as_str()) {
+            let declared = raw_obj.get("name").and_then(|v| v.as_str());
+            if declared != Some(name.as_str()) {
                 return Err(ShellError::runtime(format!(
-                    "User catalog skill name mismatch: {name}"
+                    "User catalog skill name mismatch: the entry is `{name}`, but its \"name\" is {}",
+                    declared.map_or("not text".to_string(), |d| format!("`{d}`"))
                 )));
             }
             let spec: Skill = serde_json::from_value(Value::Object(raw_obj))

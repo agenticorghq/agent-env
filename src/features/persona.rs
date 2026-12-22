@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::engine::catalog::{build_creation_prompt, upsert_specialist};
 use crate::engine::global::global_root;
-use crate::engine::model::{built_in_catalog, validate_id};
+use crate::engine::model::{built_in_catalog, unknown_name, validate_id};
 use crate::error::CliError;
 use crate::features::{
     complete_personas, load_active_catalog, parse_csv_list, read_stdin_json,
@@ -132,7 +132,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &PersonaArgs) -> Result<(), CliErro
             let spec = catalog
                 .specialists
                 .get(&id_name)
-                .ok_or_else(|| ShellError::runtime(format!("Unknown specialist: {id_name}")))?;
+                .ok_or_else(|| {
+                    unknown_name(
+                        "specialist",
+                        &id_name,
+                        catalog.specialists.keys(),
+                        "agent-env persona list",
+                    )
+                })?;
             let source_label = if catalog.overlay.custom_specialists.contains(&id_name) {
                 "custom"
             } else if catalog.overlay.extended_specialists.contains(&id_name) {
