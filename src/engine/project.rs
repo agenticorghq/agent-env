@@ -426,7 +426,12 @@ fn kept_profile_plugins(
 ) -> Result<Vec<NativePlugin>, ShellError> {
     let names = |m: &Manifest| -> BTreeSet<String> { m.components.values().flatten().cloned().collect() };
     let remaining = names(m);
-    let removed: BTreeSet<String> = names(prior_m).difference(&remaining).cloned().collect();
+    if remaining.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before = names(prior_m);
+    let removed: BTreeSet<String> = before.difference(&remaining).cloned().collect();
+    let stayed: BTreeSet<String> = before.intersection(&remaining).cloned().collect();
     // `None` when the active catalog does not have all of these profiles.
     let provided = |profiles: &BTreeSet<String>| -> Result<Option<Vec<NativePlugin>>, ShellError> {
         if !profiles.iter().all(|n| catalog.profiles.contains_key(n)) {
@@ -436,16 +441,18 @@ fn kept_profile_plugins(
         Ok(Some(used.plugins.iter().filter_map(|n| catalog.plugins.get(n)).cloned().collect()))
     };
     let still_used = provided(&remaining)?;
+    let by_stayed = provided(&stayed)?;
     let gone = provided(&removed)?;
     let has = |list: &[NativePlugin], key: &str| list.iter().any(|p| plugin_key(p) == key);
     let declared: BTreeSet<String> = prior_m.plugins.iter().map(plugin_key).collect();
     let belongs = |p: &&NativePlugin| {
         let key = plugin_key(p);
+        if declared.contains(&key) {
+            // A newly added profile has to agree with the version that the repository declares.
+            return by_stayed.as_ref().is_some_and(|used| has(used, &key));
+        }
         if still_used.as_ref().is_some_and(|used| has(used, &key)) {
             return true;
-        }
-        if declared.contains(&key) {
-            return false;
         }
         match (&still_used, &gone) {
             (Some(_), Some(gone)) => !has(gone, &key),

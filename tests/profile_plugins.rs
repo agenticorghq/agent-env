@@ -93,6 +93,11 @@ fn removing_a_profile_removes_only_its_plugins() {
     assert_eq!(change(&catalog('b'), &from, &to), list(&[("tool", 'a')]));
     let everywhere = manifest(json!({ "web": ["team"], "api": ["team"] }), &[]);
     assert_eq!(change(&catalog('b'), &everywhere, &to), list(&[("tool", 'a')]));
+
+    // Without profiles, no profile plugin is left, whatever the catalog says now.
+    let none = manifest(json!({}), &["svelte-5"]);
+    let last = manifest(json!({ ".": ["team"] }), &["svelte-5"]);
+    assert_eq!(change(&catalog_without_plugins(), &last, &none), list(&[]));
 }
 
 #[test]
@@ -111,4 +116,16 @@ fn enabling_an_agent_adds_the_plugins_that_were_left_out() {
     from.harnesses = Some(vec!["claude".to_string()]);
     assert_eq!(change(&catalog('a'), &from, &to), list(&[("tool", 'a')]));
     assert_eq!(change(&catalog('a'), &to, &from), list(&[]));
+}
+
+#[test]
+fn a_new_profile_cannot_disagree_with_a_declared_plugin() {
+    let mut from = manifest(json!({}), &["svelte-5"]);
+    from.plugins = serde_json::from_value(json!([plugin("tool", 'a')])).unwrap();
+    let mut to = manifest(json!({ ".": ["team"] }), &["svelte-5"]);
+    to.plugins = from.plugins.clone();
+    let locked = lock(&catalog('a'), &from);
+    let result = resolve_recipe(&catalog('b'), &to, &locked, false, false, Some(&from));
+    assert!(result.unwrap_err().to_string().contains("conflicts with another declaration"));
+    assert_eq!(change(&catalog('a'), &from, &to), list(&[("tool", 'a')]));
 }
