@@ -17,6 +17,7 @@ use agent_env::engine::project::{
     ApplyFlags, ApplyOutput, ApplyProjectOptions, InstallExternalSkillArgs, SHARED_LOCK,
     SHARED_PATH, add_mcp_server, apply_project, check_project, diff_project, install_external_skill,
     install_project_profile, read_project, remove_mcp_server, remove_project_profile,
+    set_project_harnesses,
 };
 use agent_env::engine::render::{BEGIN_MARKER, END_MARKER};
 use agent_env::engine::sources::Sources;
@@ -869,15 +870,7 @@ fn rebuild_lock_does_not_replace_a_skill_the_user_wrote() {
 #[test]
 fn rebuild_lock_combines_the_mcp_servers_of_both_branches() {
     let cat = offline_catalog();
-    let add = |root: &Path, name: &str| {
-        let server = McpServer {
-            name: name.to_string(),
-            command: Some("npx".to_string()),
-            args: vec!["-y".to_string(), format!("@example/{name}")],
-            ..Default::default()
-        };
-        add_mcp_server(root, &cat, server, false, true, &mut Sources::default()).unwrap();
-    };
+    let add = |root: &Path, name: &str| add_server(root, &cat, name);
     let merged = |settings: Option<&str>, conflict: bool| {
         let tmp = repo();
         let root = tmp.path().to_path_buf();
@@ -941,6 +934,130 @@ fn rebuild_lock_combines_the_mcp_servers_of_both_branches() {
     let text = read(&root, ".mcp.json");
     assert!(text.contains("alpha") && text.contains("beta") && text.contains("theirs"), "{text}");
     assert_clean(&root, &cat);
+}
+
+fn add_server(root: &Path, cat: &Catalog, name: &str) {
+    let server = McpServer {
+        name: name.to_string(),
+        command: Some("npx".to_string()),
+        args: vec!["-y".to_string(), format!("@example/{name}")],
+        ..Default::default()
+    };
+    add_mcp_server(root, cat, server, false, true, &mut Sources::default()).unwrap();
+}
+
+/// A merge of `main`, which added alpha, with `other`, which added beta. `on_other` edits first.
+fn merged_servers(harnesses: &[&str], on_main: impl Fn(&Path), on_other: impl Fn(&Path)) -> (TempDir, Catalog) {
+    let (tmp, cat) = (repo(), offline_catalog());
+    let root = tmp.path();
+    let list: Vec<String> = harnesses.iter().map(|h| h.to_string()).collect();
+    install_project_profile(root, &cat, "rust-backend", ".", true, Some(&list), &mut Sources::default()).unwrap();
+    add_server(root, &cat, "base");
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    add_server(root, &cat, "beta");
+    on_other(root);
+    commit(root, "beta");
+    git(root, &["checkout", "-q", "main"]);
+    add_server(root, &cat, "alpha");
+    on_main(root);
+    commit(root, "alpha");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    (tmp, cat)
+}
+
+#[test]
+fn rebuild_lock_never_drops_settings_inside_an_mcp_server() {
+    let beta = "[mcp_servers.beta]";
+    let edits: [(&str, &str, &str); 3] = [
+        (".mcp.json", "\"beta\": {", "\"beta\": {\n      \"timeout\": 99,"),
+        (".codex/config.toml", beta, "[mcp_servers.beta]\nenabled_tools = [\"x\"]"),
+        (".codex/config.toml", beta, "# Only for reviews\n[mcp_servers.beta]"),
+    ];
+    for (file, from, to) in edits {
+        let change = |root: &Path| {
+            let text = read(root, file);
+            assert!(text.contains(from), "{text}");
+            write(root, file, &text.replace(from, to));
+        };
+        let (tmp, cat) = merged_servers(&["claude", "codex"], |_| {}, change);
+        let root = tmp.path();
+        let before = read(root, file);
+        let err = rebuild(root, &cat, &mut Sources::default()).err().expect(to);
+        assert!(err.to_string().contains(&format!("Unresolved merge conflict in {file}")), "{err}");
+        assert_eq!(read(root, file), before);
+        // Settling that file by hand is the way on.
+        git(root, &["checkout", "-q", "--theirs", "--", file]);
+        rebuild(root, &cat, &mut Sources::default()).unwrap();
+        let text = read(root, file);
+        assert!(text.contains(to.trim_end_matches(',')) && text.contains("alpha"), "{text}");
+        assert_clean(root, &cat);
+    }
+
+    // Settings that both sides have, or only ours, are no obstacle.
+    let (tmp, cat) = merged_servers(
+        &["claude"],
+        |root| write(root, ".mcp.json", &read(root, ".mcp.json").replace("\"alpha\": {", "\"alpha\": {\n      \"timeout\": 99,")),
+        |_| {},
+    );
+    rebuild(tmp.path(), &cat, &mut Sources::default()).unwrap();
+    let text = read(tmp.path(), ".mcp.json");
+    assert!(text.contains("99") && text.contains("beta"), "{text}");
+}
+
+#[test]
+fn rebuild_lock_leaves_the_users_own_mcp_server_theirs() {
+    let (tmp, cat) = (repo(), offline_catalog());
+    let root = tmp.path();
+    let claude = ["claude".to_string()];
+    install_project_profile(root, &cat, "rust-backend", ".", true, Some(&claude), &mut Sources::default()).unwrap();
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "other"]);
+    add_server(root, &cat, "foo");
+    let own = read(root, ".mcp.json");
+    commit(root, "foo");
+    git(root, &["checkout", "-q", "main"]);
+    write(root, ".mcp.json", &own);
+    add_server(root, &cat, "foo");
+    add_server(root, &cat, "alpha");
+    commit(root, "own foo");
+    assert!(!try_git(root, &["merge", "other"]).0);
+    git(root, &["checkout", "-q", "--ours", "--", ".mcp.json"]);
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    remove_mcp_server(root, &cat, "foo", true, &mut Sources::default()).unwrap();
+    assert!(read(root, ".mcp.json").contains("foo"));
+}
+
+#[test]
+fn an_mcp_server_that_a_merge_left_twice_is_reported() {
+    let (tmp, cat) = (repo(), offline_catalog());
+    let root = tmp.path();
+    install(root, &cat, "rust-backend");
+    let text = r#"{"mcpServers": {"zeta": {"command": "mine"}, "zeta": {"command": "npx"}}}"#;
+    write(root, ".mcp.json", text);
+    let server = McpServer { name: "eta".into(), command: Some("npx".into()), ..Default::default() };
+    let err = add_mcp_server(root, &cat, server, false, true, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("more than one MCP server named zeta"), "{err}");
+    assert_eq!(read(root, ".mcp.json"), text);
+}
+
+#[test]
+fn rebuild_lock_owns_an_mcp_server_that_git_moved_with_its_file() {
+    let (tmp, cat) = merged_servers(
+        &["claude", "antigravity"],
+        |root| {
+            let list = ["claude".to_string(), "cursor".to_string()];
+            set_project_harnesses(root, &offline_catalog(), &list, false, false, true, &mut Sources::default()).unwrap();
+        },
+        |_| {},
+    );
+    let root = tmp.path();
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert!(read(root, ".cursor/mcp.json").contains("beta"));
+    remove_mcp_server(root, &cat, "beta", true, &mut Sources::default()).unwrap();
+    assert!(!read(root, ".cursor/mcp.json").contains("beta"));
+    assert!(!root.join(".agents/mcp_config.json").exists());
+    assert_clean(root, &cat);
 }
 
 #[test]

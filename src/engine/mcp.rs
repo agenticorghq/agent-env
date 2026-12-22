@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, InlineTable, Item, Table};
 
@@ -444,6 +445,47 @@ pub fn files_with_server(root: &Path, name: &str) -> Result<Vec<&'static str>, S
     Ok(found)
 }
 
+/// A server name, or `mcpServers` itself, that a JSON config has twice, as a branch merge can leave it.
+fn repeated_server(text: &str) -> Option<String> {
+    struct Keys {
+        inner: bool,
+        repeated: Option<String>,
+    }
+    impl<'de> DeserializeSeed<'de> for &mut Keys {
+        type Value = ();
+        fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+            input.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for &mut Keys {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = BTreeSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let is_servers = !self.inner && key == "mcpServers";
+                if (self.inner || is_servers) && !seen.insert(key.clone()) {
+                    self.repeated.get_or_insert(key);
+                }
+                if is_servers {
+                    self.inner = true;
+                    map.next_value_seed(&mut *self)?;
+                    self.inner = false;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut keys = Keys { inner: false, repeated: None };
+    // Anything malformed is reported by the parser proper.
+    let _ = keys.deserialize(&mut serde_json::Deserializer::from_str(text));
+    keys.repeated
+}
+
 enum Doc {
     Json(Map<String, Value>),
     Toml(Box<DocumentMut>),
@@ -471,6 +513,13 @@ impl Doc {
         let Value::Object(root) = value else {
             return Err(invalid("it is not a JSON object"));
         };
+        // The parser would drop all but the last one.
+        if let Some(name) = repeated_server(text) {
+            return Err(ShellError::runtime_with_help(
+                format!("{path} has more than one MCP server named {name}"),
+                "Rename or remove one of them, then run the command again",
+            ));
+        }
         if root.get("mcpServers").is_some_and(|v| !v.is_object()) {
             return Err(invalid("mcpServers is not an object"));
         }
@@ -557,6 +606,22 @@ impl Doc {
                 }
             }
         }
+    }
+
+    /// Removes an entry and returns the lines with comments that went with it.
+    fn remove_with_comments(&mut self, name: &str) -> Vec<String> {
+        let commented = |doc: &Self| -> Vec<String> {
+            let Self::Toml(doc) = doc else { return Vec::new() };
+            doc.to_string().lines().filter(|l| l.contains('#')).map(str::to_string).collect()
+        };
+        let mut lost = commented(self);
+        self.remove(name);
+        for line in commented(self) {
+            if let Some(i) = lost.iter().position(|l| *l == line) {
+                lost.remove(i);
+            }
+        }
+        lost
     }
 
     /// Nothing left but an empty server list.
@@ -690,21 +755,35 @@ pub fn mcp_receipt_actual(
     combined_hash(path, &doc, receipt.entries.iter().flat_map(BTreeMap::keys))
 }
 
-/// A config file in which Git left a conflict, as one side has it, when the sides differ only in
-/// servers that AgentEnv wrote. Those are written again anyway.
+/// A config file in which Git left a conflict, as our side has it, when nothing would be lost: apart
+/// from servers that AgentEnv wrote, which are written again anyway, the sides must be the same.
 pub fn settle_mcp_conflict(
     path: &str,
     [ours, theirs]: &[String; 2],
     records: &[&Receipt],
 ) -> Option<String> {
-    let own_part = |text: &str| -> Option<String> {
-        let mut doc = Doc::parse(path, text).ok()?;
-        for (name, known) in records.iter().filter_map(|r| r.entries.as_ref()).flatten() {
-            let is_written = |found: &Value| entry_hash(path, found).is_ok_and(|h| h == known.hash);
-            if known.owned && doc.get(name).as_ref().is_some_and(is_written) {
-                doc.remove(name);
+    let (mut left, mut right) = (Doc::parse(path, ours).ok()?, Doc::parse(path, theirs).ok()?);
+    for (name, known) in records.iter().filter_map(|r| r.entries.as_ref()).flatten() {
+        let written = |doc: &Doc| {
+            doc.get(name)
+                .filter(|e| known.owned && entry_hash(path, e).is_ok_and(|h| h == known.hash))
+        };
+        let (in_ours, in_theirs) = (written(&left), written(&right));
+        let our_comments = if in_ours.is_some() { left.remove_with_comments(name) } else { Vec::new() };
+        if let Some(entry) = &in_theirs {
+            // What the user added to their entry has to be in ours as well.
+            let is_plain = entry
+                .as_object()
+                .is_some_and(|e| e.keys().all(|k| MANAGED_KEYS.contains(&k.as_str())));
+            if !is_plain && in_ours.as_ref() != Some(entry) {
+                return None;
+            }
+            if right.remove_with_comments(name).iter().any(|c| !our_comments.contains(c)) {
+                return None;
             }
         }
+    }
+    let rest = |mut doc: Doc| -> Option<String> {
         if doc.is_empty() {
             return Some(String::new());
         }
@@ -715,16 +794,18 @@ pub fn settle_mcp_conflict(
         }
         Some(doc.render().ok()?.trim().to_string())
     };
-    (own_part(ours)? == own_part(theirs)?).then(|| ours.clone())
+    (rest(left)? == rest(right)?).then(|| ours.clone())
 }
 
 /// Combine what the sides of a merge recorded for a config file. `committed` holds each side's file
-/// and record: a server that a side has without a record is the user's.
+/// and record: a server that a side has and did not record as AgentEnv's is the user's. `elsewhere` holds
+/// the records of every config file: Git can move a server along when it takes a file for renamed.
 pub fn merge_mcp_receipts(
     path: &str,
     text: &str,
     records: &[&Receipt],
     committed: &[(Snapshot, Option<&Receipt>)],
+    elsewhere: &[(&str, &Receipt)],
 ) -> Result<Receipt, ShellError> {
     let doc = Doc::parse(path, text)?;
     let mut entries: BTreeMap<String, McpEntryReceipt> = BTreeMap::new();
@@ -737,10 +818,21 @@ pub fn merge_mcp_receipts(
         }
         slot.owned = owned;
     }
+    for (origin, record) in elsewhere.iter().filter(|(origin, _)| *origin != path) {
+        for (name, known) in record.entries.iter().flatten().filter(|(_, known)| known.owned) {
+            if let Some(found) = doc.get(name)
+                && !entries.contains_key(name)
+                && entry_hash(origin, &found)? == known.hash
+            {
+                let hash = entry_hash(path, &found)?;
+                entries.insert(name.clone(), McpEntryReceipt { hash, owned: true });
+            }
+        }
+    }
     for (content, record) in committed {
         let theirs = Doc::parse(path, &read_text(path, content)?)?;
         for (name, slot) in &mut entries {
-            let recorded = record.and_then(|r| r.entries.as_ref()).is_some_and(|e| e.contains_key(name));
+            let recorded = record.and_then(|r| r.entries.as_ref()?.get(name)).is_some_and(|e| e.owned);
             slot.owned &= recorded || theirs.get(name).is_none();
         }
     }

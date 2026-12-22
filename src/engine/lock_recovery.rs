@@ -888,14 +888,21 @@ fn merged_files(
             let mut text = text;
             if is_conflicted(root, &sources, path, &text)? {
                 let settled = both_readings(&text).and_then(|r| settle_mcp_conflict(path, &r, &records));
-                text = settled.ok_or_else(|| unresolved(path, "Resolve its conflict markers and keep the servers of both branches"))?;
+                text = settled.ok_or_else(|| unresolved(path, "Resolve its conflict markers, keeping your own settings and servers from both branches (each server once)"))?;
                 regenerate.insert(path.clone(), Some(text.clone()));
             }
             let mut branches = Vec::new();
             for s in sides.iter().filter(|s| merge.theirs.is_some() && !s.tree.revision.is_empty()) {
                 branches.push((committed(root, &s.tree, path)?, s.lock.files.get(path)));
             }
-            files.insert(path.clone(), merge_mcp_receipts(path, &text, &records, &branches)?);
+            let elsewhere: Vec<(&str, &Receipt)> = sources
+                .iter()
+                .flat_map(|s| &s.lock.files)
+                .filter(|(_, r)| r.kind == MCP_RECEIPT_KIND)
+                .map(|(p, r)| (p.as_str(), r))
+                .collect();
+            let receipt = merge_mcp_receipts(path, &text, &records, &branches, &elsewhere)?;
+            files.insert(path.clone(), receipt);
             continue;
         }
         let conflicted = is_conflicted(root, &sources, path, &text)?;

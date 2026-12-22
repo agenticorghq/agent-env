@@ -25,7 +25,7 @@ Run `agent-env --help` or `agent-env <command> --help` for full options.
 | `agent-env apply [--check \| --validate \| --dry-run] [--json] [--harnesses <list>] [--no-hooks]` | Reconcile repo using saved recipe (`--harnesses`: `claude`, `codex`, `antigravity`, `cursor`, `copilot`, or `all`; default: the first three; `--check` exits `0/1/2`) |
 | `agent-env apply --rebuild-lock [--dry-run]` | After a branch merge, combine both branches' declarations and rebuild the lock from Git ([details](#merging-branches)) |
 | `agent-env diff [path...] [--json]` | Compare managed files that you changed with AgentEnv's version |
-| `--keep [path...]` / `--overwrite [path...]` on `apply`, `update`, and repo `profile`, `skill` and `plugin` `install`/`remove` | Settle files that differ from what AgentEnv would write ([details](#when-a-file-conflicts)) |
+| `--keep [path...]` / `--overwrite [path...]` on `apply`, `update`, and repo `profile`, `skill` and `plugin` `install`/`remove` and `mcp` `add`/`remove` | Settle files that differ from what AgentEnv would write ([details](#when-a-file-conflicts)) |
 | `agent-env update [--dry-run] [--no-hooks]` | Refresh saved repo recipes from the active catalog (built-in + `~/.agent-env/catalog.json`) |
 | `agent-env info [--live] [--json]` | Show declared profiles, ownership, drift, and optional live native inventory |
 | `agent-env profile list [--json] \| show <name> [--json]` | List profiles or inspect a profile's resolved skills & specialists |
