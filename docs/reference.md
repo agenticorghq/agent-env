@@ -164,7 +164,7 @@ agent-env profile install react --keep .agents/skills/ui    # Install a profile 
 - **Kept files are yours.** The lock records the choice, so teammates and `apply --check` accept the file, and `update` leaves it alone. `agent-env info` lists kept files, and `agent-env diff` shows how they differ from the current version. To hand one back, name it in `--overwrite`; a bare `--overwrite` skips files you kept earlier. If you remove the profile, a kept file stays on disk.
 - **Overwritten files are saved first** under `.agents/.state/replaced/`, which Git ignores.
 - Files inside a plugin package are validated as a whole, so they can only be overwritten.
-- These flags work on repository files. For a changed file in your home directory, move your version away and run `agent-env machine apply` again.
+- These flags work on repository files. For a changed file in your home directory, `agent-env machine apply` stops and says how to get past it.
 - A lock with kept files needs an AgentEnv version that has these flags; older versions report `Invalid receipt`.
 
 ## Merging branches
@@ -176,12 +176,12 @@ agent-env apply --rebuild-lock
 git add -A && git commit
 ```
 
-This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way.
+This combines the declarations of both branches, keeps the versions that they had pinned (including an `update` made on only one of them), and writes the lock and generated files again. It works during a merge, rebase, cherry-pick or squash merge, after a bad merge commit, and on a lock that was damaged some other way. Once a squash merge is committed, Git no longer knows the other side, so the command lists the files whose record is lost.
 
 - It stops when both branches changed the same declared skill or plugin, when the conflict is in your own text or in a file you edited, or when the other branch's lock is damaged. The message says what to do.
 - If both branches ran `update` and got different versions, it uses the current branch's and lists them. Run `agent-env update` afterwards for the latest.
 - If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
-- Generated files that Git had combined are replaced without asking when both branches held exactly what AgentEnv wrote. Copies go to `.agents/.state/replaced/`.
+- Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and nobody changed the result. Copies go to `.agents/.state/replaced/`.
 
 ## Shell completion
 

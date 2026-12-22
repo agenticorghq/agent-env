@@ -914,11 +914,7 @@ fn rebuild_lock_finds_a_bad_merge_below_later_commits() {
     let cat = offline_catalog();
     let tmp = merged_profiles(&cat, "rust-backend", "react");
     let root = tmp.path();
-    git(root, &["checkout", "-q", "--ours", "--", "."]);
-    let manifest = read(root, SHARED_PATH).replace("\"rust-backend\"", "\"rust-backend\", \"react\"");
-    write(root, SHARED_PATH, &manifest);
-    write(root, SHARED_LOCK, "{}\n");
-    commit(root, "bad merge");
+    commit_bad_merge(root);
     write(root, "later.txt", "later\n");
     commit(root, "later");
 
@@ -955,6 +951,177 @@ fn rebuild_lock_works_with_the_diff3_conflict_style() {
         assert!(agents.starts_with(house_rules.unwrap_or(BEGIN_MARKER)), "{agents}");
         assert_clean(root, &cat);
     }
+}
+
+/// Commits the merge of two profiles with both declared but a lock that lost one side.
+fn commit_bad_merge(root: &Path) {
+    git(root, &["checkout", "-q", "--ours", "--", "."]);
+    let manifest = read(root, SHARED_PATH).replace("\"rust-backend\"", "\"rust-backend\", \"react\"");
+    write(root, SHARED_PATH, &manifest);
+    write(root, SHARED_LOCK, "{}\n");
+    commit(root, "bad merge");
+}
+
+#[test]
+fn rebuild_lock_reports_edits_that_have_nothing_to_do_with_the_merge() {
+    let cat = offline_catalog();
+    let mut base = cat.clone();
+    set_body(&mut base, "engineering-protocol", "Base.");
+    // Both branches start from a repository that already has the skill.
+    let start = || {
+        let tmp = repo();
+        let root = tmp.path().to_path_buf();
+        install(&root, &base, "rust-backend");
+        commit(&root, "base");
+        git(&root, &["checkout", "-q", "-b", "other"]);
+        install(&root, &base, "react");
+        commit(&root, "react");
+        git(&root, &["checkout", "-q", "main"]);
+        install(&root, &base, "supabase");
+        commit(&root, "supabase");
+        (tmp, root)
+    };
+
+    // An edit that was not committed when the merge started.
+    let (_tmp, root) = start();
+    edit(&root, PROTOCOL);
+    assert!(!try_git(&root, &["merge", "other"]).0);
+    let err = rebuild(&root, &base, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{PROTOCOL} (edited)")), "{err}");
+    let options = ApplyProjectOptions {
+        rebuild_lock: true,
+        resolution: flags(&root, Some(&[]), None).resolution,
+        ..Default::default()
+    };
+    apply_project(&root, &base, options, &mut Sources::default()).unwrap();
+    assert!(read(&root, PROTOCOL).contains("My own line."));
+    assert!(!read(&root, "AGENTS.md").contains("<<<<<<<"));
+    assert_clean(&root, &base);
+
+    // An edit that was committed after a bad merge.
+    let (_tmp, root) = start();
+    assert!(!try_git(&root, &["merge", "other"]).0);
+    write(&root, SHARED_LOCK, "{}\n");
+    git(&root, &["checkout", "-q", "--ours", "--", SHARED_PATH, "AGENTS.md"]);
+    commit(&root, "bad merge");
+    edit(&root, PROTOCOL);
+    commit(&root, "edit");
+    let err = rebuild(&root, &base, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains(&format!("{PROTOCOL} (edited)")), "{err}");
+}
+
+#[test]
+fn rebuild_lock_looks_past_unrelated_merges() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    commit_bad_merge(root);
+    for n in ["one", "two"] {
+        git(root, &["checkout", "-q", "-b", n]);
+        write(root, &format!("{n}.txt"), n);
+        commit(root, n);
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["merge", "-q", "--no-ff", "-m", n, n]);
+    }
+    rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert_clean(root, &cat);
+    for p in ["rust-backend", "react"] {
+        remove_project_profile(root, &cat, p, ".", true, &mut Sources::default()).unwrap();
+    }
+    assert_eq!(fs::read_dir(root.join(".agents/skills")).map(|d| d.count()).unwrap_or(0), 0);
+}
+
+#[test]
+fn rebuild_lock_lists_files_whose_record_a_squash_lost() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    git(root, &["merge", "--abort"]);
+    assert!(!try_git(root, &["merge", "--squash", "other"]).0);
+    commit_bad_merge(root);
+    let out = rebuild(root, &cat, &mut Sources::default()).unwrap();
+    assert!(out.summary.contains("without a record"), "{}", out.summary);
+    assert_clean(root, &cat);
+}
+
+#[test]
+fn a_file_with_conflict_markers_cannot_be_kept_by_name() {
+    let cat = offline_catalog();
+    let tmp = merged_profiles(&cat, "rust-backend", "react");
+    let root = tmp.path();
+    let options = ApplyProjectOptions {
+        rebuild_lock: true,
+        resolution: flags(root, Some(&["AGENTS.md"]), None).resolution,
+        ..Default::default()
+    };
+    let err = apply_project(root, &cat, options, &mut Sources::default()).err().unwrap();
+    assert!(err.to_string().contains("Unresolved merge conflict in AGENTS.md"), "{err}");
+}
+
+#[test]
+fn an_update_can_turn_a_folder_into_a_file_and_back() {
+    let with = |extra: &str| {
+        let mut cat = offline_catalog();
+        let files = cat.skills.get_mut("architecture-rules").unwrap().files.as_mut().unwrap();
+        files.insert(extra.to_string(), "Text\n".to_string());
+        cat
+    };
+    let (folder, file) = (with("refs/a.md"), with("refs"));
+    let refs = ".agents/skills/architecture-rules/refs";
+    let start = || {
+        let tmp = repo();
+        install(tmp.path(), &folder, "rust-backend");
+        tmp
+    };
+
+    let tmp = start();
+    let root = tmp.path();
+    update(root, &file).unwrap();
+    assert_eq!(read(root, refs), "Text\n");
+    assert_clean(root, &file);
+    update(root, &folder).unwrap();
+    assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+    assert_clean(root, &folder);
+
+    // With the user's own file in the folder there is something to decide.
+    for keep in [true, false] {
+        let tmp = start();
+        let root = tmp.path();
+        let mine = format!("{refs}/mine.md");
+        write(root, &mine, "Mine\n");
+        let err = update(root, &file).err().unwrap();
+        assert!(err.to_string().contains(&mine), "{err}");
+        let all: Option<&[&str]> = Some(&[]);
+        let options = ApplyProjectOptions {
+            update: true,
+            resolution: flags(root, all.filter(|_| keep), all.filter(|_| !keep)).resolution,
+            ..Default::default()
+        };
+        apply_project(root, &file, options, &mut Sources::default()).unwrap();
+        if keep {
+            assert_eq!(read(root, &mine), "Mine\n");
+            assert_eq!(read(root, &format!("{refs}/a.md")), "Text\n");
+        } else {
+            assert_eq!(read(root, refs), "Text\n");
+            assert_eq!(fs::read_to_string(saved_copy(root, &mine)).unwrap(), "Mine\n");
+        }
+        assert_clean(root, &file);
+        apply_with(root, &file, None, None).unwrap();
+        assert_clean(root, &file);
+    }
+
+    // Interrupted with the folder still in place.
+    let tmp = start();
+    let root = tmp.path();
+    let before = agent_env::shell::fs_tx::snapshot(root, &format!("{refs}/a.md")).unwrap();
+    let ops = [
+        Op { path: format!("{refs}/a.md"), before, after: None },
+        Op { path: refs.to_string(), before: None, after: link_snap("x") },
+    ];
+    let journal = serde_json::json!({ "schema": 1, "root": root, "operations": ops });
+    write(root, ".agents/.state/pending.json", &journal.to_string());
+    recover(root, ".agents/.state").unwrap();
+    assert_clean(root, &folder);
 }
 
 #[test]

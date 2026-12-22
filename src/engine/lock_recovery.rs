@@ -16,7 +16,7 @@ use crate::engine::model::{
 };
 use crate::engine::project::{SHARED_LOCK, SHARED_PATH, resolve_recipe};
 use crate::engine::render::{
-    BEGIN_MARKER, END_MARKER, Lock, Receipt, block_range, empty_lock, receipt_hash,
+    BEGIN_MARKER, END_MARKER, Lock, Receipt, block_range, empty_lock, receipt_fingerprint, receipt_hash,
     seal_lock, validate_lock_value,
 };
 use crate::engine::sources::repo_git;
@@ -28,19 +28,30 @@ use crate::shell::fs_tx::{
 const HISTORY_LIMIT: usize = 50;
 const REBUILD: &str = "`agent-env apply --rebuild-lock`";
 
+/// The files of a revision, or those staged under `:<stage>`, with their mode and object.
+#[derive(Default)]
+struct Tree {
+    revision: String,
+    entries: BTreeMap<String, (String, String)>,
+}
+
 /// What AgentEnv recorded on one branch.
 struct Side {
-    /// A revision, or `:<stage>` for a side that only the index still has. Empty for the working tree.
-    revision: String,
+    /// Empty for the working tree.
+    tree: Tree,
+    /// How to call this side in messages.
+    name: String,
     /// `None` when the lock was written for a declaration that can no longer be found.
     manifest: Option<Manifest>,
     lock: Lock,
     recipe: Option<Recipe>,
-    modes: BTreeMap<String, String>,
 }
 
 struct Merge {
     base: Option<Side>,
+    base_tree: Tree,
+    /// What Git made of the merge: the index, or the merge commit.
+    result: Tree,
     ours: Side,
     theirs: Option<Side>,
     /// The result of an earlier rebuild that is not committed yet.
@@ -56,6 +67,8 @@ pub struct RecoveredLock {
     /// block the merge duplicated, the value is its text with one block left.
     pub regenerate: BTreeMap<String, Option<String>>,
     pub summary: String,
+    /// Whether only one side of a possible merge was found, so that records may be missing.
+    pub one_sided: bool,
 }
 
 fn is_marker(line: &str) -> bool {
@@ -82,35 +95,46 @@ fn exists(root: &Path, object: &str) -> bool {
     git_text(root, &["rev-parse", "--verify", "--quiet", object]).is_some()
 }
 
-/// The mode of every file in a revision, or of every file staged under `:<stage>`.
-fn file_modes(root: &Path, revision: &str) -> BTreeMap<String, String> {
+fn read_tree(root: &Path, revision: &str) -> Tree {
     let stage = revision.strip_prefix(':');
     let listing = match stage {
         Some(_) => git_text(root, &["ls-files", "--stage", "-z"]),
         None => git_text(root, &["ls-tree", "-r", "-z", "--full-tree", revision]),
     };
     // `<mode> <object> <stage>` or `<mode> <type> <object>`, then a tab and the path.
-    listing
+    let entries = listing
         .unwrap_or_default()
         .split('\0')
-        .filter_map(|entry| entry.split_once('\t'))
-        .filter(|(meta, _)| stage.is_none_or(|n| meta.ends_with(&format!(" {n}"))))
-        .map(|(meta, path)| (path.to_string(), meta.split(' ').next().unwrap_or("").to_string()))
-        .collect()
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let parts: Vec<&str> = meta.split(' ').collect();
+            let [mode, second, third] = parts[..] else { return None };
+            let object = match stage {
+                Some(n) if n != third => return None,
+                Some(_) => second,
+                None => third,
+            };
+            Some((path.to_string(), (mode.to_string(), object.to_string())))
+        })
+        .collect();
+    Tree {
+        revision: revision.to_string(),
+        entries,
+    }
 }
 
-/// A file as committed or staged on one side.
-fn committed(root: &Path, side: &Side, path: &str) -> Result<Snapshot, ShellError> {
-    let Some(mode) = side.modes.get(path) else {
+/// A file as committed or staged.
+fn committed(root: &Path, tree: &Tree, path: &str) -> Result<Snapshot, ShellError> {
+    let Some((mode, object)) = tree.entries.get(path) else {
         let folder = format!("{path}/");
-        let is_folder = side.modes.keys().any(|p| p.starts_with(&folder));
+        let is_folder = tree.entries.keys().any(|p| p.starts_with(&folder));
         // A folder is certainly not something AgentEnv wrote as this file.
         return Ok(if is_folder { file_snap(b"", 0o644) } else { None });
     };
     if mode == "160000" {
         return Ok(file_snap(b"", 0o644));
     }
-    let bytes = repo_git(&["show", &format!("{}:{path}", side.revision)], root)?;
+    let bytes = repo_git(&["cat-file", "blob", object], root)?;
     Ok(match mode.as_str() {
         "120000" => link_snap(String::from_utf8_lossy(&bytes)),
         "100755" => file_snap(&bytes, 0o755),
@@ -143,34 +167,24 @@ fn manifest_for(root: &Path, revision: &str, lock: &Lock) -> Option<Manifest> {
         .find_map(matching)
 }
 
-fn invalid_side(revision: &str) -> ShellError {
-    ShellError::runtime_with_help(
-        format!("The lock on the other side of this merge is not usable: {revision}:{SHARED_LOCK}"),
-        format!("Check out that branch, run {REBUILD} there and commit it, then merge again"),
-    )
-}
-
-/// Read one side. A side without any AgentEnv files is an empty one.
-fn side_at(root: &Path, revision: &str) -> Result<Side, ShellError> {
-    if !exists(root, &format!("{revision}:{SHARED_LOCK}")) {
-        return Ok(Side {
-            revision: revision.to_string(),
-            manifest: Some(Manifest::empty()),
-            lock: empty_lock(),
-            recipe: None,
-            modes: file_modes(root, revision),
-        });
-    }
-    let lock = git_json(root, revision, SHARED_LOCK)
-        .and_then(|v| validate_lock_value(&v, false).ok())
-        .ok_or_else(|| invalid_side(revision))?;
-    Ok(Side {
-        revision: revision.to_string(),
-        manifest: manifest_for(root, revision, &lock),
+/// Read one side; `None` when its lock is damaged. A side without any AgentEnv files is an empty one.
+fn side_at(root: &Path, revision: &str) -> Option<Side> {
+    let side = |manifest, lock: Lock| Side {
+        tree: read_tree(root, revision),
+        name: match revision {
+            ":2" => "the current branch".to_string(),
+            ":3" => "the incoming changes".to_string(),
+            other => other.to_string(),
+        },
+        manifest,
         recipe: lock.recipe.clone().and_then(|r| serde_json::from_value(r).ok()),
-        modes: file_modes(root, revision),
         lock,
-    })
+    };
+    if !exists(root, &format!("{revision}:{SHARED_LOCK}")) {
+        return Some(side(Some(Manifest::empty()), empty_lock()));
+    }
+    let lock = validate_lock_value(&git_json(root, revision, SHARED_LOCK)?, false).ok()?;
+    Some(side(manifest_for(root, revision, &lock), lock))
 }
 
 /// What was last applied here, committed or not.
@@ -181,10 +195,10 @@ fn working_side(root: &Path) -> Option<Side> {
     let manifest = parse_manifest(read(SHARED_PATH))?;
     let lock = validate_lock_value(&read(SHARED_LOCK)?, false).ok()?;
     (lock.manifest == stable_key(&manifest).ok()?).then(|| Side {
-        revision: String::new(),
+        tree: Tree::default(),
+        name: "the working tree".to_string(),
         recipe: lock.recipe.clone().and_then(|r| serde_json::from_value(r).ok()),
         manifest: Some(manifest),
-        modes: BTreeMap::new(),
         lock,
     })
 }
@@ -201,12 +215,27 @@ fn merge_base(root: &Path, a: &str, b: &str) -> Option<String> {
 }
 
 fn find_merge(root: &Path) -> Result<Merge, ShellError> {
+    let damaged = |message: String, help: String| ShellError::runtime_with_help(message, help);
     let three_way = |base: Option<String>, ours: &str, theirs: &str| -> Result<Merge, ShellError> {
+        let current = side_at(root, ours).ok_or_else(|| {
+            damaged(
+                format!("The lock was already damaged on the current branch before this merge ({ours})"),
+                format!("Abort the merge, run {REBUILD}, commit the result, then merge again"),
+            )
+        })?;
+        let incoming = side_at(root, theirs).ok_or_else(|| {
+            damaged(
+                format!("The lock on the incoming side of this merge is damaged ({theirs})"),
+                format!("Abort the merge, check out that branch, run {REBUILD} there and commit it, then merge again"),
+            )
+        })?;
         Ok(Merge {
+            base_tree: base.as_ref().map(|b| read_tree(root, b)).unwrap_or_default(),
             // Without a usable ancestor, every difference counts as a change on both sides.
-            base: base.and_then(|b| side_at(root, &b).ok()),
-            ours: side_at(root, ours)?,
-            theirs: Some(side_at(root, theirs)?),
+            base: base.and_then(|b| side_at(root, &b)),
+            result: read_tree(root, ":0"),
+            ours: current,
+            theirs: Some(incoming),
             applied: working_side(root),
         })
     };
@@ -228,6 +257,8 @@ fn find_merge(root: &Path) -> Result<Merge, ShellError> {
     }
     let single = |ours: Side| Merge {
         base: None,
+        base_tree: Tree::default(),
+        result: Tree::default(),
         ours,
         theirs: None,
         applied: None,
@@ -236,25 +267,44 @@ fn find_merge(root: &Path) -> Result<Merge, ShellError> {
         return Ok(single(applied));
     }
     // The damage is already committed: go back to the last good lock, or to the merge that broke it.
+    let lock_at = |commit: &str| {
+        git_text(root, &["rev-parse", "--verify", "--quiet", &format!("{commit}:{SHARED_LOCK}")])
+    };
     let mut commit = "HEAD".to_string();
     for _ in 0..HISTORY_LIMIT {
-        if !exists(root, &commit) {
+        let Some(id) = git_text(root, &["rev-parse", "--verify", "--quiet", &commit]) else {
             break;
-        }
-        if exists(root, &format!("{commit}:{SHARED_LOCK}"))
-            && let Ok(side) = side_at(root, &commit)
+        };
+        commit = id.trim().to_string();
+        if lock_at(&commit).is_some()
+            && let Some(side) = side_at(root, &commit)
                 && side.manifest.is_some() {
-                    let short = git_text(root, &["rev-parse", "--short", &commit]);
-                    return Ok(single(Side {
-                        revision: short.map_or(commit, |s| s.trim().to_string()),
-                        ..side
-                    }));
+                    let name = commit[..commit.len().min(10)].to_string();
+                    return Ok(single(Side { name, ..side }));
                 }
         let (first, second) = (format!("{commit}^1"), format!("{commit}^2"));
-        if exists(root, &second) {
-            return three_way(merge_base(root, &first, &second), &first, &second);
+        if !exists(root, &second) {
+            commit = first;
+            continue;
         }
-        commit = first;
+        // A merge that took a parent's lock did not break it, and neither did one whose parent was
+        // damaged before; follow that parent.
+        let inherited = [&first, &second]
+            .into_iter()
+            .find(|p| lock_at(p).is_some() && lock_at(p) == lock_at(&commit))
+            .or_else(|| [&first, &second].into_iter().find(|p| side_at(root, p).is_none()));
+        if let Some(parent) = inherited {
+            commit = parent.clone();
+            continue;
+        }
+        let short = |p: &str| git_text(root, &["rev-parse", "--short=10", p]).unwrap_or_default();
+        let mut merge = three_way(merge_base(root, &first, &second), &first, &second)?;
+        merge.ours.name = short(&first).trim().to_string();
+        if let Some(theirs) = &mut merge.theirs {
+            theirs.name = short(&second).trim().to_string();
+        }
+        merge.result = read_tree(root, &commit);
+        return Ok(merge);
     }
     Err(ShellError::runtime_with_help(
         format!("No commit in this branch's recent history has a valid {SHARED_LOCK}"),
@@ -589,7 +639,7 @@ enum Origin {
 }
 
 fn origin(root: &Path, side: &Side, path: &str, is_block: bool) -> Result<Origin, ShellError> {
-    let content = committed(root, side, path)?;
+    let content = committed(root, &side.tree, path)?;
     if content.is_none() {
         return Ok(Origin::Generated);
     }
@@ -642,23 +692,41 @@ fn collapse_blocks(text: &str) -> String {
     out
 }
 
+fn is_unmerged(root: &Path, path: &str) -> bool {
+    git_text(root, &["ls-files", "--unmerged", "--", path]).is_some_and(|l| !l.trim().is_empty())
+}
+
+/// Whether the content on disk is Git's combination of two changed versions, and not a later edit.
+fn combined_by_git(root: &Path, merge: &Merge, path: &str) -> Result<bool, ShellError> {
+    if is_unmerged(root, path) {
+        return Ok(true);
+    }
+    let Some(theirs) = &merge.theirs else { return Ok(false) };
+    let versions = [&merge.ours.tree, &theirs.tree, &merge.base_tree].map(|t| t.entries.get(path));
+    if versions[0] == versions[1] || versions[..2].contains(&versions[2]) {
+        return Ok(false);
+    }
+    let result = committed(root, &merge.result, path)?;
+    Ok(result.is_some() && receipt_fingerprint(&result) == receipt_fingerprint(&snapshot(root, path)?))
+}
+
 /// Whether Git left a conflict in a file. Text that merely shows conflict markers does not count.
 fn is_conflicted(root: &Path, sides: &[&Side], path: &str, text: &str) -> Result<bool, ShellError> {
     if !has_conflict_markers(text) {
         return Ok(false);
     }
-    if git_text(root, &["ls-files", "--unmerged", "--", path]).is_some_and(|l| !l.trim().is_empty()) {
+    if is_unmerged(root, path) {
         return Ok(true);
     }
-    for s in sides.iter().filter(|s| !s.revision.is_empty()) {
-        let content = committed(root, s, path)?;
+    for s in sides.iter().filter(|s| !s.tree.revision.is_empty()) {
+        let content = committed(root, &s.tree, path)?;
         if content.is_some() && snap_text(&content).is_ok_and(|t| has_conflict_markers(&t)) {
             return Ok(false);
         }
     }
     // The working tree's own record matches: this text was applied or kept as it is.
     Ok(!sides.iter().any(|s| {
-        s.revision.is_empty()
+        s.tree.revision.is_empty()
             && s.lock.files.get(path).is_some_and(|r| {
                 r.is_kept() || unchanged(root, path, r).is_ok_and(|state| state == Some(true))
             })
@@ -727,7 +795,11 @@ fn merged_files(
             // Both sides hold what AgentEnv wrote there, so what Git made of it has no edit in it.
             let generated = !origins.is_empty()
                 && origins.iter().all(|o| *o == Origin::Generated)
-                && !records.iter().any(|r| r.is_kept());
+                && !records.iter().any(|r| r.is_kept())
+                && combined_by_git(root, merge, path)?;
+            if conflicted && resolution.keeps_by_name(path) {
+                return Err(unresolved(path, "Resolve its conflict markers before keeping it"));
+            }
             if conflicted && is_block && generated {
                 regenerate.insert(path.clone(), Some(settle_instructions(path, &text)?));
             } else if generated {
@@ -779,15 +851,6 @@ fn merged_files(
     Ok(files)
 }
 
-fn describe(side: &Side) -> String {
-    match side.revision.as_str() {
-        "" => "the working tree".to_string(),
-        ":2" => "the current branch".to_string(),
-        ":3" => "the incoming changes".to_string(),
-        other => other.to_string(),
-    }
-}
-
 pub fn recover_shared_lock(
     root: &Path,
     catalog: &Catalog,
@@ -806,7 +869,7 @@ pub fn recover_shared_lock(
     let value = serde_json::to_value(&recipe).map_err(|e| ShellError::runtime(e.to_string()))?;
 
     let sources: Vec<String> =
-        std::iter::once(&merge.ours).chain(&merge.theirs).map(describe).collect();
+        std::iter::once(&merge.ours).chain(&merge.theirs).map(|s| s.name.clone()).collect();
     let mut summary = String::new();
     if merged {
         summary.push_str(&format!("Combined both branches' declarations in {SHARED_PATH}. "));
@@ -827,5 +890,6 @@ pub fn recover_shared_lock(
         inputs,
         regenerate,
         summary,
+        one_sided: merge.theirs.is_none(),
     })
 }

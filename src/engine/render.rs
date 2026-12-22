@@ -586,7 +586,13 @@ fn compile_bundle(
     Ok(())
 }
 
-fn machine_conflict(path: &str) -> ShellError {
+fn machine_conflict(path: &str, is_block: bool) -> ShellError {
+    if is_block {
+        return ShellError::runtime_with_help(
+            format!("AgentEnv's block was changed in ~/{path}"),
+            format!("Move your own text out of the block, delete the block from `{BEGIN_MARKER}` to `{END_MARKER}`, and run the command again; AgentEnv then writes it anew and leaves the rest of the file alone"),
+        );
+    }
     ShellError::runtime_with_help(
         format!("File in your home directory differs from what AgentEnv would write: ~/{path}"),
         "Move your version somewhere else and run the command again; AgentEnv then writes its own",
@@ -602,7 +608,7 @@ pub fn compile_global(
     // Report edits before downloading anything.
     for (p, r) in &prior.files {
         if unchanged(root, p, r)? == Some(false) {
-            return Err(machine_conflict(p));
+            return Err(machine_conflict(p, r.kind == "block"));
         }
     }
     let mut wanted = BTreeMap::new();
@@ -1063,7 +1069,7 @@ pub fn reconcile(
     let result = reconcile_with(root, desired, old, global, &Resolution::default())?;
     match result.conflicts.first() {
         None => Ok(result),
-        Some(c) if global => Err(machine_conflict(&c.path)),
+        Some(c) if global => Err(machine_conflict(&c.path, desired.get(&c.path).is_some_and(|w| w.block))),
         Some(_) => Err(conflict_error(&result.conflicts, true)),
     }
 }
@@ -1133,6 +1139,8 @@ pub fn reconcile_with(
         all_paths.insert(k.clone());
     }
 
+    // Everything recorded inside a directory that the user keeps is kept with it.
+    let mut kept_directories: Vec<String> = Vec::new();
     for p in all_paths {
         managed_path(&p, global)?;
         let wanted = desired.get(&p);
@@ -1153,7 +1161,11 @@ pub fn reconcile_with(
             out.kept.push(p.clone());
             Ok(())
         };
-        if previous.is_some_and(Receipt::is_kept) && (before.is_some() || is_directory) {
+        let inside_kept = kept_directories.iter().any(|d| p.starts_with(d.as_str()));
+        if (previous.is_some_and(Receipt::is_kept) || inside_kept) && (before.is_some() || is_directory) {
+            if is_directory {
+                kept_directories.push(format!("{p}/"));
+            }
             keep(&mut out)?;
             continue;
         }
@@ -1194,7 +1206,9 @@ pub fn reconcile_with(
                 before.is_some()
             };
         let owned_before = previous.is_some_and(|prev| prev.owned);
-        let kind = if identical {
+        // A folder that holds nothing but files being retired goes away with them.
+        let makes_way = is_directory && wanted.is_some() && only_retired_files(root, &p, desired, old)?;
+        let kind = if identical || makes_way {
             None
         } else if edited {
             Some(ConflictKind::Edited)
@@ -1219,6 +1233,9 @@ pub fn reconcile_with(
                     continue;
                 }
                 Decision::Keep => {
+                    if is_directory {
+                        kept_directories.push(format!("{p}/"));
+                    }
                     keep(&mut out)?;
                     continue;
                 }
@@ -1395,7 +1412,34 @@ pub fn reconcile_with(
         }
         out.observations.insert(p, actual);
     }
+
+    // What lies inside a directory that moves away goes with it.
+    let stays = |p: &str| !moving.iter().any(|d| p.starts_with(d.as_str()));
+    out.operations.retain(|o| stays(&o.path));
+    out.observations.retain(|p, _| stays(p));
+    out.conflicts.retain(|c| stays(&c.path));
+    out.replaced.retain(|p| stays(p));
+    // Removals come first, so that a folder can give way to a file of the same name.
+    out.operations.sort_by_key(|o| o.after.is_some());
     Ok(out)
+}
+
+fn only_retired_files(
+    root: &Path,
+    dir: &str,
+    desired: &BTreeMap<String, Wanted>,
+    old: &Lock,
+) -> Result<bool, ShellError> {
+    let inside = format!("{dir}/");
+    let mut retired = Vec::new();
+    for (p, r) in old.files.iter().filter(|(p, _)| p.starts_with(&inside)) {
+        if r.owned && !r.is_kept() && !desired.contains_key(p) && unchanged(root, p, r)? == Some(true) {
+            retired.push(p.as_str());
+        }
+    }
+    let mut others = Vec::new();
+    walk_extras(root, dir, &retired.iter().copied().collect(), &mut others)?;
+    Ok(!retired.is_empty() && others.is_empty())
 }
 
 pub fn snap_content_bytes(entry: &SnapshotEntry) -> Result<Vec<u8>, ShellError> {

@@ -598,10 +598,12 @@ pub fn apply_project(
     let current = read_project_with(root, recovered.as_ref().map(|r| (&r.manifest, &r.lock)))?;
     let mut resolution = options.resolution;
     let mut recovery_summary = None;
+    let mut one_sided = false;
     if let Some(r) = recovered {
         assert_snapshots(root, &r.inputs)?;
         resolution = resolution.regenerating(r.regenerate);
         recovery_summary = Some(r.summary);
+        one_sided = r.one_sided;
     }
     // `diff` compares with the saved recipe, so it cannot show conflicts with a new one.
     let same_recipe = options.shared.is_none() && options.local.is_none() && !options.update;
@@ -683,6 +685,22 @@ pub fn apply_project(
 
     let sp = reconcile_with(root, &sw, &shared_prior, false, &resolution)?;
     let lp = reconcile_with(root, &lw, &local_prior, false, &resolution)?;
+    if let (true, Some(summary)) = (one_sided, &mut recovery_summary) {
+        let unrecorded: Vec<&str> = sp
+            .records
+            .iter()
+            .filter(|(p, r)| !r.owned && !r.is_kept() && !shared_prior.files.contains_key(*p))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if !unrecorded.is_empty() {
+            let more = if unrecorded.len() > 5 { ", ..." } else { "" };
+            summary.push_str(&format!(
+                "\n{} file(s) were already here without a record in that lock, so AgentEnv treats them as yours and leaves them when you remove their profile or skill: {}{more}. To hand them over, delete them and run `agent-env apply`.",
+                unrecorded.len(),
+                unrecorded[..unrecorded.len().min(5)].join(", ")
+            ));
+        }
+    }
     let conflicts: Vec<Conflict> = sp.conflicts.into_iter().chain(lp.conflicts).collect();
     let kept: Vec<String> = sp.kept.into_iter().chain(lp.kept).collect();
     let replaced: Vec<String> = sp.replaced.into_iter().chain(lp.replaced).collect();

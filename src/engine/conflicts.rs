@@ -11,7 +11,7 @@ use crate::engine::render::{Lock, Receipt, receipt_actual};
 use crate::shell::error::ShellError;
 use crate::shell::exec::resolve_executable;
 use crate::shell::fs_tx::{
-    Snapshot, SnapshotEntry, lstat, replace, safe_path, snapshot, unique_suffix,
+    Snapshot, SnapshotEntry, below_file, lstat, replace, safe_path, snapshot, unique_suffix,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -158,6 +158,10 @@ impl Resolution {
         self.keep.as_ref().is_some_and(Vec::is_empty) || self.names(&self.keep, path)
     }
 
+    pub fn keeps_by_name(&self, path: &str) -> bool {
+        self.names(&self.keep, path)
+    }
+
     /// Whether the user named this path, as opposed to selecting everything.
     fn names(&self, list: &Option<Vec<String>>, path: &str) -> bool {
         list.iter().flatten().any(|s| covers(s, path))
@@ -182,6 +186,9 @@ pub enum OnDisk {
 }
 
 pub fn on_disk(root: &Path, path: &str) -> Result<OnDisk, ShellError> {
+    if below_file(root, path)? {
+        return Ok(OnDisk::Entry(None));
+    }
     let full = safe_path(root, path)?;
     if lstat(&full)?.is_some_and(|m| m.is_dir()) {
         return Ok(OnDisk::Directory);

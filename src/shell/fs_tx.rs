@@ -237,7 +237,38 @@ pub fn snap_text(s: &Snapshot) -> Result<String, ShellError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether a parent of this path is a regular file, so that nothing can exist at the path.
+pub fn below_file(root: &Path, rel: &str) -> Result<bool, ShellError> {
+    validate_relative(rel, false)?;
+    let mut cur = root.to_path_buf();
+    for part in Path::new(rel).parent().into_iter().flat_map(Path::iter) {
+        cur.push(part);
+        match lstat(&cur)? {
+            Some(st) if st.is_file() => return Ok(true),
+            Some(st) if st.is_dir() => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Like `snapshot`, but a folder that these operations fill or empty counts as no file: a file and a
+/// folder of the same name replace each other in a transaction.
+fn snapshot_among(root: &Path, rel: &str, ops: &[Op]) -> Result<Snapshot, ShellError> {
+    let inside = format!("{rel}/");
+    if ops.iter().any(|o| o.path.starts_with(&inside))
+        && !below_file(root, rel)?
+        && Move::is_directory(root, rel)?
+    {
+        return Ok(None);
+    }
+    snapshot(root, rel)
+}
+
 pub fn snapshot(root: &Path, rel: &str) -> Result<Snapshot, ShellError> {
+    if below_file(root, rel)? {
+        return Ok(None);
+    }
     let p = safe_path(root, rel)?;
     let Some(st) = lstat(&p)? else {
         return Ok(None);
@@ -651,7 +682,7 @@ pub fn transaction_with_moves(
     assert_snapshots(root, observations)?;
     check_pending(root, state)?;
     for o in ops.iter().filter(|o| !moves.iter().any(|m| m.from == o.path)) {
-        if !same_snap(&snapshot(root, &o.path)?, &o.before) {
+        if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.before) {
             return Err(ShellError::runtime(format!(
                 "Changed since planning: {}",
                 o.path
@@ -688,11 +719,11 @@ pub fn transaction_with_moves(
             m.run(root)?;
         }
         for o in &changes {
-            if !same_snap(&snapshot(root, &o.path)?, &o.before) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.before) {
                 return Err(ShellError::runtime(format!("Concurrent edit: {}", o.path)));
             }
             replace(root, &o.path, &o.after, None)?;
-            if !same_snap(&snapshot(root, &o.path)?, &o.after) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
                 return Err(ShellError::runtime(format!(
                     "Verification failed: {}",
                     o.path
@@ -700,7 +731,7 @@ pub fn transaction_with_moves(
             }
         }
         for o in &changes {
-            if !same_snap(&snapshot(root, &o.path)?, &o.after) {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
                 return Err(ShellError::runtime(format!(
                     "Changed during apply: {}",
                     o.path
@@ -708,10 +739,13 @@ pub fn transaction_with_moves(
             }
         }
         let mut final_expected = observations.clone();
-        for o in ops {
-            final_expected.insert(o.path.clone(), o.after.clone());
-        }
+        final_expected.retain(|p, _| !ops.iter().any(|o| o.path == *p));
         assert_snapshots(root, &final_expected)?;
+        for o in ops {
+            if !same_snap(&snapshot_among(root, &o.path, ops)?, &o.after) {
+                return Err(ShellError::runtime(format!("Changed during apply: {}", o.path)));
+            }
+        }
         verify()
     })();
 
@@ -766,10 +800,11 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
     let mut revertible: Vec<Op> = Vec::new();
     for o in &journal.operations {
         // The directory never left, so nothing was written in its place.
-        if journal.moves.iter().any(|m| m.from == o.path) && Move::is_directory(root, &o.path)? {
+        if journal.moves.iter().any(|m| m.from == o.path) && Move::is_directory(root, &o.path)?
+        {
             continue;
         }
-        let actual = match snapshot(root, &o.path) {
+        let actual = match snapshot_among(root, &o.path, &journal.operations) {
             Ok(s) => s,
             Err(_) => {
                 blocked.push(o.clone());
@@ -785,7 +820,7 @@ pub fn recover(root: &Path, state: &str) -> Result<(), ShellError> {
 
     let mut reverted = 0usize;
     for o in revertible.iter().rev() {
-        if same_snap(&snapshot(root, &o.path)?, &o.after) {
+        if same_snap(&snapshot_among(root, &o.path, &journal.operations)?, &o.after) {
             replace(root, &o.path, &o.before, None)?;
             reverted += 1;
         }
