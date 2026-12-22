@@ -1783,7 +1783,7 @@ fn root_personas_do_not_mention_a_dot() {
     for entry in fs::read_dir(tmp.path().join(".claude/agents")).unwrap() {
         let text = fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(!text.contains("Component: .") && !text.contains("for .\n"), "{text}");
-        assert!(text.contains("verification for the whole repository."), "{text}");
+        assert!(text.contains("specialist for the whole repository."), "{text}");
     }
 }
 
