@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 pub use crate::engine::git_source::GitUrlResolver;
 use crate::engine::git_source::{default_git_url_resolver, git_isolated, git_remote, resolve_ref};
 use crate::engine::model::{
-    GitSource, NativePlugin, Skill, parse_frontmatter, posix_dirname, validate_id,
+    GitSource, NativePlugin, Skill, parse_frontmatter, posix_dirname, skill_name_mismatch, validate_id,
     validate_revision, validate_source,
 };
 use crate::shell::error::ShellError;
@@ -550,11 +550,7 @@ impl Sources {
             ))
         })?;
         if fm.name.as_deref() != Some(spec.name.as_str()) {
-            return Err(ShellError::runtime(format!(
-                "Upstream skill name mismatch: {} (SKILL.md says {})",
-                spec.name,
-                fm.name.as_deref().unwrap_or("nothing usable")
-            )));
+            return Err(skill_name_mismatch(&spec.name, fm.name.as_deref()));
         }
 
         if let Some(git_spec) = &spec.git {

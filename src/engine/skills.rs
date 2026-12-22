@@ -14,7 +14,7 @@ use crate::engine::model::{
     validate_id, validate_revision,
 };
 use crate::engine::project::{
-    ApplyOutput, ApplyProjectOptions, apply_project_with_hooks, declare_skill,
+    ApplyFlags, ApplyOutput, ApplyProjectOptions, apply_project_with_hooks, declare_skill,
     profile_skill_policies, read_project, resolve_recipe,
 };
 use crate::engine::sources::{Blob, DiscoveredSkill, Sources};
@@ -243,18 +243,19 @@ pub fn resolve_skill_request(
     })
 }
 
-pub struct InstallSkillArgs<'a> {
+pub struct InstallSkillArgs<'a, F: Into<ApplyFlags> = bool> {
     pub request: SkillRequest<'a>,
     pub path: &'a str,
     pub manual: bool,
     pub local: bool,
-    pub no_hooks: bool,
+    /// `true` to skip hooks, or `ApplyFlags` to also settle conflicting files.
+    pub no_hooks: F,
 }
 
-pub fn install_skill(
+pub fn install_skill<F: Into<ApplyFlags>>(
     root: &Path,
     catalog: &Catalog,
-    args: &InstallSkillArgs<'_>,
+    args: InstallSkillArgs<'_, F>,
     sources: &mut Sources,
 ) -> Result<ApplyOutput, ShellError> {
     let path = validate_component(args.path)?;
@@ -680,12 +681,14 @@ pub fn update_skills(
     filter: &SkillFilter<'_>,
     retarget: &Retarget<'_>,
     dry_run: bool,
-    no_hooks: bool,
+    flags: impl Into<ApplyFlags>,
     sources: &mut Sources,
 ) -> Result<UpdateOutput, ShellError> {
     let cur = read_project(root)?;
     let plan = plan_repo(root, catalog, filter, retarget, sources)?;
-    if plan.updates.is_empty() {
+    let ApplyFlags { no_hooks, resolution } = flags.into();
+    // With a choice about conflicting files there is still something to settle.
+    if plan.updates.is_empty() && !resolution.is_given() {
         return Ok(UpdateOutput {
             rows: plan.rows,
             apply: None,
@@ -696,6 +699,7 @@ pub fn update_skills(
         expected_inputs: Some(cur.inputs),
         dry_run,
         no_hooks,
+        resolution,
         ..Default::default()
     };
     for update in plan.updates {

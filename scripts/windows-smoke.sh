@@ -50,6 +50,50 @@ expect 0 "$bin" apply --check
 echo edited >> .agents/skills/architecture-rules/SKILL.md
 expect 1 "$bin" apply --check
 git checkout -q -- .
+
+# Only the edit counts as a conflict, not the line endings, and paths may use backslashes.
+skill=.agents/skills/architecture-rules/SKILL.md
+echo edited >> "$skill"
+expect 2 "$bin" apply --no-hooks
+"$bin" diff > "$temp/diff"
+grep -q '^+edited' "$temp/diff"
+[ "$(grep -c '^-[^-]' "$temp/diff")" -eq 0 ]
+native_skill="$skill"
+[ "${OS:-}" != Windows_NT ] || native_skill="${skill//\//\\}"
+"$bin" apply --no-hooks --keep "$native_skill"
+expect 0 "$bin" apply --check
+grep -q '^edited' "$skill"
+"$bin" apply --no-hooks --overwrite "$native_skill"
+expect 0 "$bin" apply --check
+expect 1 grep -q '^edited' "$skill"
+
+# Two branches that both change the setup, merged in a checkout with CRLF.
+git checkout -q -- .
+git add --renormalize AGENTS.md
+git commit -qm 'Store with LF'
+git checkout -q -b one
+"$bin" profile install rust-backend --no-hooks
+git add -A
+git commit -qm one
+git checkout -q -b two HEAD~1
+"$bin" profile install react --no-hooks
+git add -A
+git commit -qm two
+# Let Git write every file again, as a fresh checkout would.
+git rm -rq --cached .
+git reset -q --hard
+expect 1 git merge -q one
+grep -q '^<<<<<<< ' AGENTS.md
+[ "$(tr -cd '\r' < AGENTS.md | wc -c)" -gt 20 ]
+"$bin" apply --rebuild-lock --no-hooks
+expect 0 "$bin" apply --check
+grep -q rust-backend .agents/env.json
+grep -q react .agents/env.json
+git merge --abort
+git checkout -q -f -B main-again one~1
+git clean -qfd
+expect 0 "$bin" apply --check
+
 "$bin" profile install rust-backend --no-hooks
 "$bin" profile remove rust-backend --no-hooks
 "$bin" profile remove svelte --no-hooks

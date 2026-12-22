@@ -5,7 +5,7 @@ use clap_complete::engine::ArgValueCandidates;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::engine::model::{Catalog, Skill, validate_id};
+use crate::engine::model::{Catalog, Skill, unknown_name, validate_id};
 use crate::engine::project::remove_external_skill;
 use crate::engine::skills::{
     InstallSkillArgs, Retarget, SkillFilter, SkillRequest, SkillStatus, UpdateState, install_skill,
@@ -14,8 +14,8 @@ use crate::engine::skills::{
 use crate::engine::sources::{DiscoveredSkill, Sources};
 use crate::error::CliError;
 use crate::features::{
-    complete_skills, load_listing_catalog, load_repo_catalog, custom_label, print_apply_output, refresh_completion_caches,
-    require_git_root,
+    ChangeArgs, complete_skills, custom_label, load_listing_catalog, load_repo_catalog,
+    print_apply_output, refresh_completion_caches, require_git_root,
 };
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
@@ -124,9 +124,8 @@ pub enum SkillCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Move declared skills to their newest version
@@ -149,9 +148,8 @@ pub enum SkillCmd {
         #[arg(long)]
         dry_run: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 
     /// Show which declared skills have a newer version
@@ -186,9 +184,8 @@ pub enum SkillCmd {
         #[arg(long)]
         local: bool,
 
-        /// Skip post-apply Gortex tracking hook
-        #[arg(long)]
-        no_hooks: bool,
+        #[command(flatten)]
+        change: ChangeArgs,
     },
 }
 
@@ -406,9 +403,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
         SkillCmd::Show { name } => {
             let id_name = validate_id(name)?;
             let catalog = load_listing_catalog()?;
-            let spec = installable_skills(&catalog)
-                .remove(&id_name)
-                .ok_or_else(|| ShellError::runtime(format!("Unknown skill: {id_name}")))?;
+            let mut installable = installable_skills(&catalog);
+            let spec = installable.remove(&id_name).ok_or_else(|| {
+                unknown_name("skill", &id_name, installable.keys().copied(), "agent-env skill list")
+            })?;
             let source_label = skill_source(&catalog, &id_name);
             let data = if let Some(ref g) = spec.git {
                 json!({
@@ -465,13 +463,14 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             path,
             manual,
             local,
-            no_hooks,
+            change,
         } => {
             let request = select.request(source);
             if *list {
                 return print_source_skills(ctx, &request);
             }
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let args = InstallSkillArgs {
@@ -479,9 +478,9 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 path,
                 manual: *manual,
                 local: *local,
-                no_hooks: *no_hooks,
+                no_hooks: flags,
             };
-            let out = install_skill(&root, &catalog, &args, &mut sources)?;
+            let out = install_skill(&root, &catalog, args, &mut sources)?;
             print_apply_output(ctx, &out)?;
             Ok(())
         }
@@ -491,9 +490,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             path,
             local,
             dry_run,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let filter = SkillFilter {
@@ -507,7 +507,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 &filter,
                 &retarget.retarget(),
                 *dry_run,
-                *no_hooks,
+                flags,
                 &mut sources,
             )?;
             if ctx.json {
@@ -548,9 +548,10 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
             name,
             path,
             local,
-            no_hooks,
+            change,
         } => {
             let root = require_git_root()?;
+            let flags = change.flags(&root)?;
             let mut sources = Sources::default();
             let catalog = load_repo_catalog(&root, &mut sources)?;
             let out = remove_external_skill(
@@ -559,7 +560,7 @@ pub fn run(ctx: &mut ExecutionContext, args: &SkillArgs) -> Result<(), CliError>
                 name,
                 path,
                 *local,
-                *no_hooks,
+                flags,
                 &mut sources,
             )?;
             print_apply_output(ctx, &out)?;
