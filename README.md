@@ -23,7 +23,13 @@ brew tap agenticorghq/agent-env https://github.com/agenticorghq/agent-env
 brew install agenticorghq/agent-env/agent-env
 ```
 
-Update a script install with `agent-env machine apply`, and a Homebrew install with `brew upgrade agent-env`.
+On Windows, in PowerShell (see [what differs on Windows](docs/reference.md#windows)):
+
+```powershell
+irm https://raw.githubusercontent.com/agenticorghq/agent-env/main/install.ps1 | iex
+```
+
+Update a script install with `agent-env machine apply`, a Homebrew install with `brew upgrade agent-env`, and a Windows install by running the installer again.
 
 ## 2. First-time machine setup (optional)
 

@@ -33,6 +33,7 @@ use crate::engine::shared_catalog::{
     SHARED_CATALOG_PATH, explain_missing, explain_missing_local,
 };
 use crate::engine::sources::{Sources, head, repo_git};
+use crate::shell::platform::{EXACT_CHECKOUT, canonicalize, to_lf};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::paths::home_dir;
@@ -52,7 +53,7 @@ pub fn git_root(cwd: &Path) -> Result<PathBuf, ShellError> {
     // Fast path: walk ancestors for a standard `.git` directory when GIT_DIR/GIT_WORK_TREE are unset.
     // Falls back to `git rev-parse --show-toplevel` for worktrees, submodules (`.git` file), or custom GIT_DIR.
     if std::env::var_os("GIT_DIR").is_none() && std::env::var_os("GIT_WORK_TREE").is_none() {
-        let abs = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        let abs = canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         for ancestor in abs.ancestors() {
             let dot_git = ancestor.join(".git");
             if let Ok(meta) = fs::symlink_metadata(&dot_git) {
@@ -65,7 +66,7 @@ pub fn git_root(cwd: &Path) -> Result<PathBuf, ShellError> {
     }
     let out = repo_git(&["rev-parse", "--show-toplevel"], cwd)?;
     let raw = String::from_utf8_lossy(&out).trim().to_string();
-    fs::canonicalize(&raw).map_err(ShellError::from)
+    canonicalize(&raw).map_err(ShellError::from)
 }
 
 pub struct ProjectState {
@@ -1267,7 +1268,14 @@ fn installed_skill_files(dir: &Path) -> Option<BTreeMap<PathBuf, Vec<u8>>> {
                 && entry.file_type()?.is_file()
             {
                 let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-                out.insert(rel, fs::read(&path)?);
+                let bytes = fs::read(&path)?;
+                // A Windows checkout may differ from the personal copy only in line endings.
+                let bytes = if EXACT_CHECKOUT {
+                    bytes
+                } else {
+                    to_lf(&bytes).into_owned()
+                };
+                out.insert(rel, bytes);
             }
         }
         Ok(())
@@ -2096,4 +2104,20 @@ pub fn inspect_project(
         inherited: "Machine configuration is separate; run agent-env machine info".to_string(),
         configured: cur.has_shared || cur.has_local,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_skill_comparison_follows_checkout_line_endings() {
+        let files = |text: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("SKILL.md"), text).unwrap();
+            installed_skill_files(dir.path()).unwrap()
+        };
+        assert_eq!(files("a\r\nb\r\n") == files("a\nb\n"), !EXACT_CHECKOUT);
+        assert_ne!(files("a\n"), files("b\n"));
+    }
 }

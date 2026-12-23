@@ -26,6 +26,7 @@ use crate::engine::render::{
 use crate::engine::sources::repo_git;
 use crate::shell::error::ShellError;
 use crate::shell::exec::resolve_executable;
+use crate::shell::platform::EXACT_CHECKOUT;
 use crate::shell::fs_tx::{
     Snapshot, SnapshotEntry, file_snap, link_snap, snap_text, snapshot,
 };
@@ -928,12 +929,14 @@ fn combined_by_git(root: &Path, merge: &Merge, path: &str, is_block: bool) -> Re
             _ => return Ok(false),
         }
     }
-    if !is_block && !modes.contains(&mode) {
+    if !is_block && EXACT_CHECKOUT && !modes.contains(&mode) {
         return Ok(false);
     }
     let relevant = |text: &str| -> Option<[Option<String>; 2]> {
+        // Git stores LF, while a checkout on Windows may have CRLF.
+        let text = if EXACT_CHECKOUT { text.to_string() } else { text.replace("\r\n", "\n") };
         let mut parts = [None, None];
-        for (part, reading) in parts.iter_mut().zip(both_readings(text)?) {
+        for (part, reading) in parts.iter_mut().zip(both_readings(&text)?) {
             *part = if is_block {
                 block_range(&reading).ok()?.map(|b| b.raw.to_string())
             } else {

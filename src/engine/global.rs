@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +21,7 @@ use crate::engine::render::{
     DriftEntry, Lock, compile_global, drift, empty_lock, reconcile, seal_lock, validate_lock_value,
 };
 use crate::engine::sources::Sources;
+use crate::shell::platform::canonicalize;
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::fs_tx::{
@@ -58,7 +58,7 @@ impl Default for ToolsReceipt {
 
 pub fn global_root() -> Result<PathBuf, ShellError> {
     let raw = home_dir()?;
-    fs::canonicalize(&raw).or(Ok(raw))
+    canonicalize(&raw).or(Ok(raw))
 }
 
 pub fn has_machine_setup(root: &Path) -> Result<bool, ShellError> {
@@ -184,6 +184,8 @@ fn declared_native_setups(want: &GlobalRecipe) -> Vec<&'static str> {
 }
 
 const LINUX_MOLD_TARGET_KEY: &str = "cfg(target_os = \"linux\")";
+/// Machine tools come from Homebrew, which does not run on Windows.
+const SUPPORTS_MACHINE_TOOLS: bool = cfg!(not(windows));
 const MOLD_LINK_ARG: &str = "link-arg=-fuse-ld=mold";
 
 /// Returns whether a global tool is applicable on the given OS (`std::env::consts::OS`).
@@ -446,6 +448,7 @@ fn global_drift(
     t: &ToolsReceipt,
     no_tools: bool,
 ) -> Result<Vec<DriftEntry>, ShellError> {
+    let no_tools = no_tools || !SUPPORTS_MACHINE_TOOLS;
     let mut changes = drift(root, old)?;
     if old.schema == 1 {
         changes.push(DriftEntry {
@@ -608,6 +611,7 @@ pub fn global_check(
     validate_only: bool,
     no_tools: bool,
 ) -> Result<GlobalCheckResult, ShellError> {
+    let no_tools = no_tools || !SUPPORTS_MACHINE_TOOLS;
     check_pending(root, GLOBAL_STATE)?;
     let old = read_global_lock(root)?;
     let want = desired_global(catalog)?;
@@ -744,6 +748,7 @@ pub fn global_apply(
     dry_run: bool,
     sources: &mut Sources,
 ) -> Result<GlobalApplyOutput, ShellError> {
+    let no_tools = no_tools || !SUPPORTS_MACHINE_TOOLS;
     check_pending(root, GLOBAL_STATE)?;
     let mut inputs: BTreeMap<String, Snapshot> = BTreeMap::new();
     inputs.insert(GLOBAL_LOCK_PATH.to_string(), snapshot(root, GLOBAL_LOCK_PATH)?);

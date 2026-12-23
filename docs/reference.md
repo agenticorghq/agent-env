@@ -351,6 +351,33 @@ This combines the declarations of both branches, keeps the versions that they ha
 - If you resolved `env.json` by hand to something that neither branch nor their combination declares, those folders are resolved from your active catalog.
 - Generated files that Git had combined are replaced without asking (even with a bare `--keep`) when both branches held exactly what AgentEnv wrote and the file is still exactly what Git made of them. If you changed it afterwards, staged or not, it is listed as `edited`. After `git merge --squash` or `git stash pop`, files that Git combined without a conflict are also listed as `edited`, because Git does not say where they came from; `--overwrite` is right if you did not change them. Copies go to `.agents/.state/replaced/`.
 
+---
+
+## Windows
+
+There is a native x64 build. It needs [Git for Windows](https://git-scm.com/download/win) and writes the same files and locks as macOS and Linux, so a team can mix systems.
+
+**Before the first use:** AgentEnv links skills into `.claude/skills/` with symbolic links, which Windows and Git turn off by default.
+
+1. Turn on Developer Mode in Windows settings (search for "Developer").
+2. Run `git config --global core.symlinks true`.
+3. Clone again any repository that already contains AgentEnv files. Without this, Git writes the links as small text files, and `agent-env apply --check` reports them as modified.
+
+**What differs:**
+
+- To update, run `install.ps1` again. `machine apply` does not update the executable, and `machine rollback` has nothing to restore.
+- `machine apply` skips machine tools and the Cargo config, as with `--no-tools`, because the tools come from Homebrew.
+- Files that Git checked out with CRLF line endings count as unchanged. AgentEnv writes LF.
+- Windows has no executable bit, so AgentEnv cannot notice when only that changed. If you add a skill that contains executable scripts from Windows, run `git update-index --chmod=+x <file>` on each script before you commit. Otherwise macOS, Linux and the CI check report those files as modified. Adding such skills from macOS or Linux avoids this.
+- If a skill's own source files use CRLF line endings, add a rule such as `.agents/skills/<name>/** -text` to `.gitattributes`, then run `git add --renormalize .agents/skills/<name>`, plus a normal `git add` for files that are new. Otherwise Git may store them with LF, and macOS, Linux and the CI check report them as modified.
+- Personal files are not made private with permissions; they rely on your user profile's own access rules.
+- Shell completion is not available for PowerShell.
+- The binary is not signed, so SmartScreen may warn if you download it with a browser.
+
+In WSL, use the Linux install instead.
+
+---
+
 ## CI check
 
 `agenticorghq/agent-env` is also a GitHub Action for Linux and macOS runners. It downloads a release, verifies its checksum, and runs `agent-env apply --check`, which changes nothing. The job fails when a managed file was edited (and not [kept](#when-a-file-conflicts)), is missing, or no longer matches `.agents/env.json`, and the log lists the files. Native plugins are skipped, because their install receipts stay on each person's machine.

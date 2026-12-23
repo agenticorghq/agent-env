@@ -1,6 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use crate::engine::model::{
 };
 use crate::engine::render::{Wanted, local_plugin_base, snap_content_bytes};
 use crate::engine::sources::{Blob, Sources};
+use crate::shell::platform::{EXACT_CHECKOUT, PermissionsExt, to_lf};
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
 use crate::shell::fs_tx::{
@@ -133,8 +134,8 @@ pub fn payload_hash(files: &BTreeMap<String, Blob>) -> Result<String, ShellError
         .map(|(p, b)| {
             json!([
                 p,
-                sha256_hex(&b.data),
-                (b.mode & 0o111) != 0
+                sha256_hex(&if EXACT_CHECKOUT { Cow::Borrowed(&b.data[..]) } else { to_lf(&b.data) }),
+                EXACT_CHECKOUT && (b.mode & 0o111) != 0
             ])
         })
         .collect();

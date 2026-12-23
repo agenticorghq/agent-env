@@ -1,7 +1,6 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -12,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::shell::error::ShellError;
 use crate::shell::exec::{CommandOptions, available, run_command};
+use crate::shell::platform::{OpenOptionsExt, PermissionsExt, canonicalize, set_mode};
 use crate::shell::fs_tx::{
     lstat, private_json, read_json_or, register_process_cleanup, replace, safe_path, sha256_hex,
     with_lock, write_file_atomic,
@@ -132,7 +132,7 @@ fn copy_file_atomic(
             .open(&tmp)?;
         std::io::copy(&mut src, &mut out)?;
         out.sync_all()?;
-        out.set_permissions(fs::Permissions::from_mode(target_mode))?;
+        set_mode(&out, target_mode)?;
         drop(out);
         fs::rename(&tmp, &dst)?;
         Ok(())
@@ -370,7 +370,7 @@ pub fn activate_candidate_file<F>(
 where
     F: Fn(&Path, &Path) -> Result<(), ShellError>,
 {
-    let real_src = fs::canonicalize(source_path)?;
+    let real_src = canonicalize(source_path)?;
     if !HEX64_RE.is_match(expected_hash) || hash_file(&real_src)? != expected_hash {
         return Err(ShellError::runtime("Release checksum mismatch"));
     }
@@ -552,8 +552,8 @@ pub fn refresh_installed(
     if !st.is_file() || st.file_type().is_symlink() {
         return Ok(false);
     }
-    let real_cur = fs::canonicalize(current_exec)?;
-    let real_bin = fs::canonicalize(&bin)?;
+    let real_cur = canonicalize(current_exec)?;
+    let real_bin = canonicalize(&bin)?;
     if real_cur != real_bin {
         return Ok(false);
     }

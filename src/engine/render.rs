@@ -17,6 +17,7 @@ use crate::engine::model::{
     validate_component, validate_id, validate_recipe_value,
 };
 use crate::engine::sources::Sources;
+use crate::shell::platform::{EXACT_CHECKOUT, to_lf};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{
     Op, Snapshot, SnapshotEntry, file_snap, fingerprint, link_snap, lstat, parse_json_file,
@@ -336,6 +337,24 @@ pub fn block_range(s: &str) -> Result<Option<BlockRange<'_>>, ShellError> {
     }))
 }
 
+/// Undoes what a checkout on Windows changes: the file with the line endings and executable bit it
+/// was recorded with, if that explains the recorded hash, and otherwise the file as it is.
+fn recorded_form(entry: SnapshotEntry, hash: &str) -> Result<SnapshotEntry, ShellError> {
+    if !matches!(entry, SnapshotEntry::File { .. }) {
+        return Ok(entry);
+    }
+    let raw = snap_content_bytes(&entry)?;
+    for data in [&raw[..], &to_lf(&raw)] {
+        for mode in [0o644, 0o755] {
+            let candidate = file_snap(data, mode);
+            if receipt_fingerprint(&candidate).as_deref() == Some(hash) {
+                return Ok(candidate.unwrap());
+            }
+        }
+    }
+    Ok(entry)
+}
+
 /// Name the instruction file that a block error is about.
 pub fn in_file(err: ShellError, path: &str) -> ShellError {
     match err {
@@ -353,14 +372,24 @@ fn shown_path(root: &Path, path: &str) -> String {
     if is_home { format!("~/{path}") } else { path.to_string() }
 }
 
-/// The hash that a receipt of this kind would record for the given content.
+/// The hash that a receipt of this kind would record for the given content, ignoring what a checkout
+/// on Windows changes.
 pub fn receipt_hash(content: &Snapshot, r: &Receipt) -> Result<Option<String>, ShellError> {
     match content {
         Some(SnapshotEntry::File { .. }) if r.kind == "block" => {
-            Ok(block_range(&snap_text(content)?)?.map(|b| sha256_hex(b.raw.as_bytes())))
+            Ok(block_range(&snap_text(content)?)?.map(|b| {
+                let hash = sha256_hex(b.raw.as_bytes());
+                if EXACT_CHECKOUT || hash == r.hash {
+                    return hash;
+                }
+                sha256_hex(&to_lf(b.raw.as_bytes()))
+            }))
         }
         Some(_) if r.kind == "block" => {
             Err(ShellError::runtime("Instruction file is not regular"))
+        }
+        Some(entry) if !EXACT_CHECKOUT => {
+            Ok(receipt_fingerprint(&Some(recorded_form(entry.clone(), &r.hash)?)))
         }
         _ => Ok(receipt_fingerprint(content)),
     }
@@ -556,7 +585,8 @@ fn compile_bundle(
         if all_match {
             for (p, r) in old {
                 let snap = match on_disk(root, p)? {
-                    OnDisk::Entry(Some(entry)) => entry,
+                    OnDisk::Entry(Some(entry)) if EXACT_CHECKOUT => entry,
+                    OnDisk::Entry(Some(entry)) => recorded_form(entry, &r.hash)?,
                     // Reconciliation leaves a kept path alone, so its content is not used.
                     _ if r.is_kept() => file_snap(b"", 0o644).unwrap(),
                     _ => {
@@ -1324,9 +1354,22 @@ pub fn reconcile_with(
         };
         let wanted_snap = wanted.map(|w| w.value.clone());
         let identical = if is_block {
-            existing_block.as_ref().map(|b| b.raw) == next.as_deref()
+            match (&existing_block, &next) {
+                (Some(b), Some(n)) => {
+                    b.raw == n
+                        || (!EXACT_CHECKOUT && *to_lf(b.raw.as_bytes()) == *n.as_bytes())
+                }
+                (b, n) => b.is_none() && n.is_none(),
+            }
         } else {
-            receipt_fingerprint(&before) == receipt_fingerprint(&wanted_snap)
+            let wanted_hash = receipt_fingerprint(&wanted_snap);
+            let found = match (&before, &wanted_hash) {
+                (Some(entry), Some(hash)) if !EXACT_CHECKOUT => {
+                    Some(recorded_form(entry.clone(), hash)?)
+                }
+                _ => before.clone(),
+            };
+            receipt_fingerprint(&found) == wanted_hash
         } && !is_directory
             && !replaces_link;
 
@@ -1405,7 +1448,9 @@ pub fn reconcile_with(
             }
             let mut result_text = original.clone();
             if let Some(ref next_str) = next {
-                result_text = if let Some(ref b) = existing_block {
+                result_text = if identical {
+                    original.clone()
+                } else if let Some(ref b) = existing_block {
                     format!("{}{}{}", &original[..b.start], next_str, &original[b.stop..])
                 } else {
                     let nl1 = if !original.is_empty() && !original.ends_with('\n') {
@@ -1632,4 +1677,28 @@ fn only_retired_files(
 
 pub fn snap_content_bytes(entry: &SnapshotEntry) -> Result<Vec<u8>, ShellError> {
     snap_bytes(&Some(entry.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_form_undoes_a_windows_checkout_but_not_an_edit() {
+        let snap = |data: &[u8], mode| file_snap(data, mode).unwrap();
+        for recorded in [
+            snap(b"#!/bin/sh\nrun\n", 0o755),
+            snap(b"text\n", 0o644),
+            snap(b"@echo off\r\n", 0o644),
+        ] {
+            let hash = receipt_fingerprint(&Some(recorded.clone())).unwrap();
+            let text = String::from_utf8(snap_content_bytes(&recorded).unwrap()).unwrap();
+            let crlf = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            for on_disk in [snap(text.as_bytes(), 0o644), snap(crlf.as_bytes(), 0o644)] {
+                assert_eq!(recorded_form(on_disk, &hash).unwrap(), recorded);
+            }
+            let edited = snap(format!("{text}edit").as_bytes(), 0o644);
+            assert_eq!(recorded_form(edited.clone(), &hash).unwrap(), edited);
+        }
+    }
 }
