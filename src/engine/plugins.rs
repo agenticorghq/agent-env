@@ -868,7 +868,9 @@ fn apply_plugins_for(
         }
         let mut r = ledger.entries.get(&k).cloned();
         let a = journal.entries.get(&k).cloned();
-        if r.as_ref().is_none_or(|rec| rec.content_hash.is_none())
+        // An earlier receipt for a plugin that was only observed says nothing about this install.
+        if r.as_ref()
+            .is_none_or(|rec| !rec.owned || rec.content_hash.is_none())
             && let Some(ref act) = a
                 && act.operation == "install" && act.status == "pending" {
                     let rows = list_native_plugins(root, "claude", 180_000)?;
@@ -990,15 +992,19 @@ fn apply_plugins_for(
 
             if let Some(ref pend) = pending
                 && pend.status == "pending" {
-                    if pend.operation != "install"
+                    if pend.operation == "remove" {
+                        // Declared again after an interrupted removal. The receipt, if one is left,
+                        // still records ownership, so drop the removal and carry on as usual.
+                        journal.entries.remove(k);
+                        private_json(root, &actions_file(state_dir), &journal)?;
+                    } else if pend.operation != "install"
                         || stable_key(&pend.spec)? != stable_key(spec)?
                         || pend.approved_hash.as_deref() != Some(approved_hash.as_str())
                     {
                         return Err(ShellError::runtime(format!(
                             "Conflicting pending native operation: {k}"
                         )));
-                    }
-                    if let Some(ref r) = row {
+                    } else if let Some(ref r) = row {
                         verified_identity(Some(r), &expected, spec)?;
                         owned = pend.before_absent || owned;
                     }
@@ -1018,7 +1024,7 @@ fn apply_plugins_for(
                 );
                 private_json(root, &actions_file(state_dir), &journal)?;
                 mutated_native = true;
-                run_command(
+                let installed = run_command(
                     &[
                         "claude",
                         "plugin",
@@ -1029,11 +1035,24 @@ fn apply_plugins_for(
                     ],
                     root,
                     CommandOptions::default(),
-                )?;
-                owned = true;
+                );
+                if let Err(err) = installed {
+                    // Without this, a plugin the user installs later would look like ours.
+                    let absent = list_native_plugins(root, "claude", 180_000)
+                        .and_then(|rows| Ok(match_row(&rows, root, *scope, spec)?.is_none()))
+                        .unwrap_or(false);
+                    if absent {
+                        owned = false;
+                        journal.entries.remove(k);
+                        private_json(root, &actions_file(state_dir), &journal)?;
+                    }
+                    return Err(err);
+                }
                 let rows = list_native_plugins(root, "claude", 180_000)?;
                 row = match_row(&rows, root, *scope, spec)?.cloned();
                 last_row = row.clone();
+                verified_identity(row.as_ref(), &expected, spec)?;
+                owned = true;
             }
 
             if row.as_ref().is_none_or(|r| r.enabled != Some(true)) && owned {

@@ -140,7 +140,7 @@ agent-env machine info --json | head -n 15
 cargo_home="$HOME/cargo-test-home"
 cargo_bin="$HOME/cargo-stub-bin"
 mkdir -p "$cargo_home/.cargo" "$cargo_bin"
-for tool in gortex agent-browser sccache rg jq uv; do
+for tool in gortex agent-browser sccache mold rg jq uv; do
   printf '#!/bin/sh\nexit 0\n' > "$cargo_bin/$tool"
   chmod +x "$cargo_bin/$tool"
 done

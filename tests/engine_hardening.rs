@@ -32,7 +32,10 @@ use agent_env::shell::fs_tx::{
     Op, file_snap, format_json_pretty, recover, sha256_hex, snapshot, transaction, with_lock,
 };
 
+mod support;
+
 fn init_git_repo(dir: &Path) {
+    support::clear_git_env();
     let run = |args: &[&str]| {
         let out = Command::new("git")
             .args(args)
@@ -58,6 +61,7 @@ fn init_git_repo(dir: &Path) {
 }
 
 fn create_local_git_source(base: &Path, files: &[(&str, &str)], sha256_repo: bool) -> (PathBuf, String) {
+    support::clear_git_env();
     let repo_dir = base.join(if sha256_repo { "src-sha256" } else { "src-sha1" });
     fs::create_dir_all(&repo_dir).unwrap();
     let run = |args: &[&str]| {

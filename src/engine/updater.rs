@@ -334,15 +334,16 @@ where
             private_json(root, JOURNAL_PATH, &rec)?;
             fs::rename(&stage_abs, safe_path(root, BINARY_PATH)?)?;
             if let Err(err) = probe(&safe_path(root, BINARY_PATH)?, root) {
-                if let Some(ref b) = before {
-                    let _ = copy_file_atomic(
-                        &safe_path(root, PREVIOUS_PATH)?,
-                        root,
-                        BINARY_PATH,
-                        Some(b.mode),
-                    );
-                } else {
-                    let _ = replace(root, BINARY_PATH, &None, None);
+                let restored = match before {
+                    Some(ref b) => safe_path(root, PREVIOUS_PATH)
+                        .and_then(|prev| copy_file_atomic(&prev, root, BINARY_PATH, Some(b.mode))),
+                    None => replace(root, BINARY_PATH, &None, None),
+                };
+                // The journal must outlive a failed restore so that the next run can recover.
+                if let Err(restore_err) = restored {
+                    return Err(ShellError::runtime(format!(
+                        "{err}; restoring the previous executable failed: {restore_err}"
+                    )));
                 }
                 let _ = replace(root, JOURNAL_PATH, &None, None);
                 return Err(err);
