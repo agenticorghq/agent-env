@@ -376,6 +376,7 @@ There is a native x64 build. It needs [Git for Windows](https://git-scm.com/down
 
 In WSL, use the Linux install instead.
 
+---
 
 ## CI check
 

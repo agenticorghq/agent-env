@@ -70,7 +70,8 @@ expect 1 grep -q '^edited' "$skill"
 # Two branches that both change the setup, merged in a checkout with CRLF.
 git checkout -q -- .
 git add --renormalize AGENTS.md
-git commit -qm 'Store with LF'
+# Git for Windows already stored it so, and then there is nothing left to commit.
+git commit -q --allow-empty -m 'Store with LF'
 git checkout -q -b one
 "$bin" profile install rust-backend --no-hooks
 git add -A
