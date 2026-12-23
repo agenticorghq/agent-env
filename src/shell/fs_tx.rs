@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::error::ShellError;
+use super::platform::{
+    DirBuilderExt, EXACT_CHECKOUT, OpenOptionsExt, PermissionsExt, canonicalize, link_target,
+    pid_alive, remove_file_or_link, rename_over, set_mode, symlink,
+};
 
 const MAX_BACKUPS: usize = 20;
 
@@ -146,6 +149,7 @@ pub fn validate_relative(v: &str, allow_dot: bool) -> Result<(), ShellError> {
     let ok = !v.is_empty()
         && !v.starts_with('/')
         && !v.contains('\\')
+        && !(cfg!(windows) && v.contains(':'))
         && !v.bytes().any(|b| b <= 0x1f || b == 0x7f)
         && v.split('/')
             .all(|s| !s.is_empty() && s != "." && s != ".." && s != ".git");
@@ -171,7 +175,7 @@ pub fn resolve_realish(target: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(target)
     };
-    if let Ok(canon) = fs::canonicalize(&abs) {
+    if let Ok(canon) = canonicalize(&abs) {
         return canon;
     }
     match (abs.parent(), abs.file_name()) {
@@ -281,9 +285,8 @@ pub fn snapshot(root: &Path, rel: &str) -> Result<Snapshot, ShellError> {
         return Ok(None);
     };
     if st.file_type().is_symlink() {
-        let target = fs::read_link(&p)?;
         return Ok(Some(SnapshotEntry::Link {
-            target: target.to_string_lossy().into_owned(),
+            target: link_target(&p)?,
         }));
     }
     if !st.is_file() {
@@ -309,8 +312,22 @@ pub fn fingerprint(s: &Snapshot) -> Option<String> {
     }
 }
 
+fn without_mode(s: &Snapshot) -> Snapshot {
+    match s {
+        Some(SnapshotEntry::File { data, .. }) => Some(SnapshotEntry::File {
+            data: data.clone(),
+            mode: 0,
+        }),
+        other => other.clone(),
+    }
+}
+
 pub fn same_snap(a: &Snapshot, b: &Snapshot) -> bool {
-    fingerprint(a) == fingerprint(b)
+    if EXACT_CHECKOUT {
+        fingerprint(a) == fingerprint(b)
+    } else {
+        without_mode(a) == without_mode(b)
+    }
 }
 
 pub fn parse_json_file<T: serde::de::DeserializeOwned>(
@@ -370,10 +387,10 @@ pub fn write_file_atomic(
             .mode(mode)
             .open(&tmp)?;
         f.write_all(data)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        set_mode(&f, mode)?;
         f.sync_data()?;
         drop(f);
-        fs::rename(&tmp, &p)?;
+        rename_over(&tmp, &p)?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -429,7 +446,7 @@ pub fn replace(
     match snap {
         None => {
             if lstat(&p)?.is_some() {
-                fs::remove_file(&p)?;
+                remove_file_or_link(&p)?;
             }
             prune_empty_managed_parents(root, rel)?;
             Ok(())
@@ -447,11 +464,11 @@ pub fn replace(
             let tmp = parent.join(format!(".agent-env-{}", unique_suffix()));
             let res = (|| -> Result<(), ShellError> {
                 symlink(target, &tmp)?;
-                fs::rename(&tmp, &p)?;
+                rename_over(&tmp, &p)?;
                 Ok(())
             })();
             if res.is_err() {
-                let _ = fs::remove_file(&tmp);
+                let _ = remove_file_or_link(&tmp);
             }
             res
         }
@@ -492,22 +509,6 @@ pub fn check_pending(root: &Path, state: &str) -> Result<(), ShellError> {
     Ok(())
 }
 
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
-fn is_pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) only probes process existence without sending a signal.
-    let rc = unsafe { kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    io::Error::last_os_error().raw_os_error() == Some(1) // EPERM
-}
-
 pub fn describe_pid_file(pid_path: &Path) -> String {
     let Ok(Some(st)) = lstat(pid_path) else {
         return "no PID recorded".to_string();
@@ -524,10 +525,10 @@ pub fn describe_pid_file(pid_path: &Path) -> String {
     };
     match raw.parse::<i32>() {
         Ok(pid) if pid > 0 => {
-            if is_pid_alive(pid) {
-                format!("PID {pid} appears active")
-            } else {
-                format!("PID {pid} is not running (likely stale)")
+            match pid_alive(pid) {
+                Some(true) => format!("PID {pid} appears active"),
+                Some(false) => format!("PID {pid} is not running (likely stale)"),
+                None => format!("PID {pid}"),
             }
         }
         _ => format!("unreadable PID '{raw}'"),

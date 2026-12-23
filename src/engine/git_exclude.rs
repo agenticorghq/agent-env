@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use crate::shell::platform::{OpenOptionsExt, PermissionsExt, set_mode};
 use crate::shell::error::ShellError;
 use crate::shell::fs_tx::{describe_pid_file, lstat, register_process_cleanup, unique_suffix};
 
@@ -204,7 +204,7 @@ pub fn ensure_ignored(
                     .create_new(true)
                     .mode(target_mode)
                     .open(&temp)?;
-                tf.set_permissions(fs::Permissions::from_mode(target_mode))?;
+                set_mode(&tf, target_mode)?;
                 tf.write_all(next.as_bytes())?;
                 tf.sync_data()?;
                 drop(tf);

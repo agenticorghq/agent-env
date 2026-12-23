@@ -1,4 +1,3 @@
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 
 use clap::{Args, Subcommand};
@@ -32,6 +31,7 @@ use crate::features::skill::{
     unchecked_error,
 };
 use crate::features::{complete_skills, load_active_catalog, refresh_completion_caches};
+use crate::shell::platform::ExitStatusExt;
 use crate::shell::context::ExecutionContext;
 use crate::shell::error::ShellError;
 use crate::shell::exec::sanitize_path_env;

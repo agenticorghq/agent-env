@@ -17,7 +17,7 @@ use crate::engine::model::{Catalog, GitSource, posix_join, validate_revision};
 use crate::engine::project::{
     ApplyFlags, ApplyOutput, ApplyProjectOptions, ProjectState, apply_project_with_hooks, read_project,
 };
-use crate::engine::render::{Wanted, receipt_fingerprint};
+use crate::engine::render::{Wanted, receipt_actual};
 use crate::engine::skills::{SkillRequest, resolve_source};
 use crate::engine::sources::Sources;
 use crate::shell::error::ShellError;
@@ -143,7 +143,8 @@ fn saved_copy(
     };
     let snap = snapshot(root, SHARED_CATALOG_PATH)?;
     if !matches!(snap, Some(SnapshotEntry::File { .. }))
-        || receipt_fingerprint(&snap).as_deref() != Some(receipt.hash.as_str())
+        || receipt_actual(root, SHARED_CATALOG_PATH, receipt)?.as_deref()
+            != Some(receipt.hash.as_str())
     {
         return Ok(None);
     }

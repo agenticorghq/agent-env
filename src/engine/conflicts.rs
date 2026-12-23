@@ -12,6 +12,7 @@ use crate::engine::shared_catalog::SHARED_CATALOG_PATH;
 use crate::engine::render::{Lock, Receipt, receipt_actual};
 use crate::shell::error::ShellError;
 use crate::shell::exec::resolve_executable;
+use crate::shell::platform::EXACT_CHECKOUT;
 use crate::shell::fs_tx::{
     Snapshot, SnapshotEntry, below_file, lstat, replace, safe_path, snapshot, unique_suffix,
 };
@@ -79,8 +80,9 @@ fn normalize_selector(root: &Path, raw: &str) -> Result<String, ShellError> {
         Ok(rel) => rel.to_string_lossy().into_owned(),
         Err(_) => raw.to_string(),
     };
+    let relative = if cfg!(windows) { relative.replace('\\', "/") } else { relative };
     let trimmed = relative.trim_start_matches("./").trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "." || trimmed.starts_with('/') {
+    if trimmed.is_empty() || trimmed == "." || trimmed.starts_with('/') || Path::new(trimmed).is_absolute() {
         return Err(ShellError::usage(format!(
             "Not a path inside the repository: {raw}. Leave out the path to select every conflicting file."
         )));
@@ -344,6 +346,8 @@ pub fn render_diff(conflicts: &[Conflict], color: bool) -> Result<String, ShellE
     let out = Command::new(git)
         .args(["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-prefix"])
         .arg(if color { "--color=always" } else { "--color=never" })
+        // Git for Windows checks files out with CRLF, which is not an edit.
+        .args((!EXACT_CHECKOUT).then_some("--ignore-cr-at-eol"))
         .args(["--", ours, theirs])
         .current_dir(temp.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")

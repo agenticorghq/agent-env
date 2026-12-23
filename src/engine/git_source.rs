@@ -239,6 +239,9 @@ fn git_with_env(
 
 /// Only settings that decide how to reach and authenticate to a host are carried over.
 fn is_access_setting(key: &str) -> bool {
+    if is_windows_tls_setting(key) {
+        return true;
+    }
     if key.starts_with("credential.") {
         return key != "credential.interactive";
     }
@@ -261,9 +264,15 @@ fn is_access_setting(key: &str) -> bool {
     }
 }
 
+/// Git for Windows can use the Windows certificate store, which company proxies often rely on.
+fn is_windows_tls_setting(key: &str) -> bool {
+    cfg!(windows) && matches!(key, "http.sslbackend" | "http.schannelcheckrevoke")
+}
+
 /// The subset that is needed to reach a host at all and says nothing about who is asking.
 fn is_transport_setting(key: &str) -> bool {
-    key.starts_with("http.")
+    is_windows_tls_setting(key)
+        || key.starts_with("http.")
         && key.rsplit('.').next().is_some_and(|name| {
             matches!(name, "sslcainfo" | "sslcapath" | "proxy" | "proxyauthmethod")
         })
@@ -272,7 +281,7 @@ fn is_transport_setting(key: &str) -> bool {
 /// Add `BatchMode` to OpenSSH commands so that they fail instead of asking on the terminal.
 fn without_prompts(ssh_command: &str) -> String {
     let program = ssh_command.split_whitespace().next().unwrap_or("");
-    if program.rsplit('/').next() == Some("ssh") {
+    if matches!(program.rsplit(['/', '\\']).next(), Some("ssh" | "ssh.exe")) {
         format!("{ssh_command} -oBatchMode=yes")
     } else {
         ssh_command.to_string()
